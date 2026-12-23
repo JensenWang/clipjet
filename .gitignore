@@ -1,0 +1,11 @@
+.build/
+.swiftpm/
+dist/
+*.xcodeproj
+*.xcworkspace
+*.xcuserdata/
+.DS_Store
+*.log
+CLAUDE.md
+AGENTS.md
+GEMINI.md

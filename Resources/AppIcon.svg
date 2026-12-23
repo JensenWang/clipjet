@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="squircleClip">
+      <path d="M 308.29 100.00 L 715.71 100.00 C 842.17 100.00 924.00 181.83 924.00 308.29 L 924.00 715.71 C 924.00 842.17 842.17 924.00 715.71 924.00 L 308.29 924.00 C 181.83 924.00 100.00 842.17 100.00 715.71 L 100.00 308.29 C 100.00 181.83 181.83 100.00 308.29 100.00 Z"/>
+    </clipPath>
+    <filter id="dockShadow" x="-16%" y="-14%" width="132%" height="138%">
+      <feDropShadow dx="0" dy="22" stdDeviation="20" flood-color="#03050C" flood-opacity="0.25"/>
+      <feDropShadow dx="0" dy="5" stdDeviation="5" flood-color="#03050C" flood-opacity="0.12"/>
+    </filter>
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.239"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+    </linearGradient>
+
+    <linearGradient id="bgC2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="60%" stop-color="#F2F3F7"/>
+      <stop offset="100%" stop-color="#E4E6EE"/>
+    </linearGradient>
+    <linearGradient id="backCardC2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#C8CFD9"/>
+      <stop offset="100%" stop-color="#AEB6C5"/>
+    </linearGradient>
+    <linearGradient id="obsidianC2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2B303B"/>
+      <stop offset="48%" stop-color="#191D26"/>
+      <stop offset="100%" stop-color="#101218"/>
+    </linearGradient>
+    <linearGradient id="orangeC2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FF7633"/>
+      <stop offset="52%" stop-color="#FF4F14"/>
+      <stop offset="100%" stop-color="#DE3400"/>
+    </linearGradient>
+    <linearGradient id="plumeC2" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFD066"/>
+      <stop offset="35%" stop-color="#FF5514"/>
+      <stop offset="100%" stop-color="#DE3400" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="jetLC2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EBF0F8"/>
+    </linearGradient>
+    <linearGradient id="jetRC2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#D0D8E6"/>
+      <stop offset="100%" stop-color="#9AA5BA"/>
+    </linearGradient>
+    <filter id="slabDropC2" x="-22%" y="-18%" width="144%" height="148%">
+      <feDropShadow dx="0" dy="22" stdDeviation="20" flood-color="#0E121D" flood-opacity="0.28"/>
+      <feDropShadow dx="0" dy="5" stdDeviation="5" flood-color="#0E121D" flood-opacity="0.16"/>
+    </filter>
+    <filter id="jetDropC2" x="-26%" y="-26%" width="152%" height="158%">
+      <feDropShadow dx="0" dy="16" stdDeviation="14" flood-color="#000000" flood-opacity="0.58"/>
+    </filter>
+    
+  </defs>
+  <path d="M 308.29 100.00 L 715.71 100.00 C 842.17 100.00 924.00 181.83 924.00 308.29 L 924.00 715.71 C 924.00 842.17 842.17 924.00 715.71 924.00 L 308.29 924.00 C 181.83 924.00 100.00 842.17 100.00 715.71 L 100.00 308.29 C 100.00 181.83 181.83 100.00 308.29 100.00 Z" fill="#0A0B0F" filter="url(#dockShadow)"/>
+  <g clip-path="url(#squircleClip)">
+
+    <rect x="0" y="0" width="1024" height="1024" fill="url(#bgC2)"/>
+
+    <!-- Brushed-titanium rear copy sheet stacked cleanly top-right -->
+    <rect x="344" y="220" width="406" height="492" rx="56" fill="url(#backCardC2)"/>
+    <rect x="345.5" y="221.5" width="403" height="489" rx="54.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="2.5"/>
+
+    <!-- Anodized matte-obsidian precision 3D Clipboard body -->
+    <g filter="url(#slabDropC2)">
+      <rect x="272" y="272" width="438" height="530" rx="58" fill="#08090D" transform="translate(0 12)"/>
+      <rect x="272" y="272" width="438" height="530" rx="58" fill="url(#obsidianC2)"/>
+      <rect x="273.5" y="273.5" width="435" height="527" rx="56.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="2.5"/>
+    </g>
+
+    <!-- Recessed bay + Machined Dieter Rams Safety-Orange top Clipboard Clasp -->
+    <rect x="378" y="258" width="226" height="72" rx="36" fill="#090A0E"/>
+    <g filter="url(#jetDropC2)">
+      <rect x="390" y="232" width="202" height="70" rx="35" fill="#992300" transform="translate(0 7)"/>
+      <rect x="390" y="232" width="202" height="70" rx="35" fill="url(#orangeC2)"/>
+      <rect x="391.5" y="233.5" width="199" height="67" rx="33.5" fill="none" stroke="#FFC9AE" stroke-opacity="0.58" stroke-width="2"/>
+      <rect x="458" y="260" width="66" height="14" rx="7" fill="#781C00" opacity="0.60"/>
+    </g>
+
+    <!-- Sculpted 3D Ceramic-White Supersonic Delta Jet launching dynamically across the obsidian clipboard! -->
+    <g filter="url(#jetDropC2)" transform="translate(502 552) rotate(42) scale(0.76)">
+      <!-- Safety-Orange geometric afterburner flame echoing top clasp! -->
+      <path d="M -30 184 L 30 184 L 16 320 C 12 344 -12 344 -16 320 Z" fill="url(#plumeC2)"/>
+
+      <!-- 3D extruded underside thickness -->
+      <path d="M 0 -244 C -16 -208 -34 -146 -46 -84 L -228 110 C -240 123 -233 144 -215 144 L -54 144 L -34 196 C -30 206 -16 208 -8 200 L 0 184 L 8 200 C 16 208 30 206 34 196 L 54 144 L 215 144 C 233 144 240 123 228 110 L 46 -84 C 34 -146 16 -208 0 -244 Z" fill="#5E687B" transform="translate(0 -244) scale(1.00 1.028) translate(0 244) translate(5 8)"/>
+      <path d="M 0 -244 C -16 -208 -34 -146 -46 -84 L -228 110 C -240 123 -233 144 -215 144 L -54 144 L -34 196 C -30 206 -16 208 -8 200 L 0 184 Z" fill="url(#jetLC2)"/>
+      <path d="M 0 -244 C 16 -208 34 -146 46 -84 L 228 110 C 240 123 233 144 215 144 L 54 144 L 34 196 C 30 206 16 208 8 200 L 0 184 Z" fill="url(#jetRC2)"/>
+      <path d="M 0 -240 C -15 -204 -33 -144 -45 -84 L -224 108" fill="none" stroke="#FFFFFF" stroke-width="4.5" stroke-linecap="round"/>
+
+      <!-- Precision dark-obsidian & orange cockpit pin -->
+      <rect x="-15" y="-100" width="30" height="90" rx="15" fill="#141720"/>
+      <rect x="-8" y="-90" width="16" height="70" rx="8" fill="url(#orangeC2)"/>
+    </g>
+    
+  </g>
+  <path d="M 309.28 102.00 L 714.72 102.00 C 840.57 102.00 922.00 183.43 922.00 309.28 L 922.00 714.72 C 922.00 840.57 840.57 922.00 714.72 922.00 L 309.28 922.00 C 183.43 922.00 102.00 840.57 102.00 714.72 L 102.00 309.28 C 102.00 183.43 183.43 102.00 309.28 102.00 Z" fill="none" stroke="url(#rimGrad)" stroke-width="2.5"/>
+  <path d="M 308.66 100.75 L 715.34 100.75 C 841.57 100.75 923.25 182.43 923.25 308.66 L 923.25 715.34 C 923.25 841.57 841.57 923.25 715.34 923.25 L 308.66 923.25 C 182.43 923.25 100.75 841.57 100.75 715.34 L 100.75 308.66 C 100.75 182.43 182.43 100.75 308.66 100.75 Z" fill="none" stroke="#000000" stroke-opacity="0.11" stroke-width="1.5"/>
+</svg>
