@@ -118,17 +118,106 @@ public enum Theme {
     /// Soft translucent fill for the capsule Power Search input container.
     public static let searchFieldSurfaceColor = NSColor(name: nil) { appearance in
         if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-            return NSColor(calibratedWhite: 1.0, alpha: 0.085)
+            return NSColor(calibratedWhite: 1.0, alpha: 0.075)
         }
-        return NSColor(calibratedWhite: 1.0, alpha: 0.62)
+        return NSColor(calibratedWhite: 1.0, alpha: 0.72)
+    }
+
+    /// Elevated translucent fill used while the capsule Power Search input holds keyboard focus.
+    public static let searchFieldFocusedSurfaceColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(calibratedWhite: 1.0, alpha: 0.11)
+        }
+        return NSColor(calibratedWhite: 1.0, alpha: 0.94)
     }
 
     /// Delicate 0.5pt border framing the unfocused capsule Power Search input.
     public static let searchFieldBorderColor = NSColor(name: nil) { appearance in
         if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
-            return NSColor(calibratedWhite: 1.0, alpha: 0.13)
+            return NSColor(calibratedWhite: 1.0, alpha: 0.12)
         }
-        return NSColor(calibratedWhite: 0.0, alpha: 0.11)
+        return NSColor(calibratedWhite: 0.0, alpha: 0.10)
+    }
+
+    /// Recessed translucent capsule track enclosing the centered segmented scope tabs.
+    public static let segmentedTrackBackgroundColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(calibratedWhite: 1.0, alpha: 0.065)
+        }
+        return NSColor(calibratedWhite: 0.0, alpha: 0.048)
+    }
+
+    /// Subtle 0.5pt hairline border encircling the centered segmented scope track.
+    public static let segmentedTrackBorderColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(calibratedWhite: 1.0, alpha: 0.075)
+        }
+        return NSColor(calibratedWhite: 0.0, alpha: 0.055)
+    }
+
+    /// Elevated liquid-glass sliding thumb highlighting the active scope tab inside the segmented track.
+    public static let segmentedThumbBackgroundColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(calibratedWhite: 1.0, alpha: 0.145)
+        }
+        return NSColor(calibratedWhite: 1.0, alpha: 0.96)
+    }
+
+    /// Crisp 0.5pt specular rim framing the sliding segmented thumb.
+    public static let segmentedThumbBorderColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(calibratedWhite: 1.0, alpha: 0.14)
+        }
+        return NSColor(calibratedWhite: 0.0, alpha: 0.06)
+    }
+
+    /// Quiet rounded hover fill for borderless ghost filter chips and compact toolbar controls.
+    public static let ghostHoverBackgroundColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(calibratedWhite: 1.0, alpha: 0.085)
+        }
+        return NSColor(calibratedWhite: 0.0, alpha: 0.058)
+    }
+
+    /// Soft tinted fill indicating an active ghost filter chip, filter toggle, or dropdown filter.
+    public static let ghostActiveBackgroundColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor.controlAccentColor.withAlphaComponent(0.24)
+        }
+        return NSColor.controlAccentColor.withAlphaComponent(0.12)
+    }
+
+    /// Subtle accent hairline stroke framing an active ghost filter control.
+    public static let ghostActiveBorderColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor.controlAccentColor.withAlphaComponent(0.42)
+        }
+        return NSColor.controlAccentColor.withAlphaComponent(0.24)
+    }
+
+    /// High-contrast accent ink for active ghost filter chips and dropdowns across Aqua and Dark Aqua.
+    /// Lightens `controlAccentColor` under Dark Aqua so active labels and SF Symbols stay crisp over dark tinted glass.
+    public static let ghostActiveForegroundColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor.controlAccentColor.blended(withFraction: 0.42, of: .white) ?? NSColor(hex: "#60A5FA")
+        }
+        return NSColor.controlAccentColor
+    }
+
+    /// Restrained fill for inline keyboard shortcut keycap hints (such as `⌘F`).
+    public static let keycapBackgroundColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(calibratedWhite: 1.0, alpha: 0.085)
+        }
+        return NSColor(calibratedWhite: 0.0, alpha: 0.055)
+    }
+
+    /// Delicate 0.5pt border framing inline keyboard shortcut keycap hints.
+    public static let keycapBorderColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(calibratedWhite: 1.0, alpha: 0.11)
+        }
+        return NSColor(calibratedWhite: 0.0, alpha: 0.09)
     }
 
     /// Subtle translucent pill surface used by inactive filter chips and tabs.
@@ -279,18 +368,19 @@ public enum Theme {
 
     // MARK: - Sizing
 
-    /// Returns card width, card height, and total shelf panel height for a user density preset,
+    /// Returns card width, card height, and collapsed single-row shelf panel height for a user density preset,
     /// sized with generous vertical breathing room for hover elevation and diffused focus halos.
+    /// Expanding the collapsible filter bar adds its 33pt block height dynamically on top of `panelHeight`.
     /// - Parameter preset: Selected card size preset.
     /// - Returns: Tuple `(width, height, panelHeight)` in points.
     public static func cardDimensions(for preset: CardSizePreset) -> (width: CGFloat, height: CGFloat, panelHeight: CGFloat) {
         switch preset {
         case .compact:
-            return (width: 224, height: 184, panelHeight: 320)
+            return (width: 224, height: 184, panelHeight: 286)
         case .normal:
-            return (width: 272, height: 228, panelHeight: 366)
+            return (width: 272, height: 228, panelHeight: 332)
         case .large:
-            return (width: 328, height: 272, panelHeight: 412)
+            return (width: 328, height: 272, panelHeight: 378)
         }
     }
 

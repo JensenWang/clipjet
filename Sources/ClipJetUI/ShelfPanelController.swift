@@ -145,7 +145,7 @@ private final class CapsuleSearchFieldCell: NSSearchFieldCell {
     private static let leadingIconInset: CGFloat = 10
     private static let trailingIconInset: CGFloat = 10
     private static let textLeadingOffset: CGFloat = 29
-    private static let textTrailingInset: CGFloat = 28
+    private static let textTrailingInset: CGFloat = 34
 
     /// Creates a borderless capsule search cell with crisp SF Symbol search and clear buttons.
     override init(textCell string: String) {
@@ -236,34 +236,73 @@ private final class CapsuleSearchFieldCell: NSSearchFieldCell {
     }
 }
 
-/// Borderless `NSPopUpButtonCell` that draws a vertically centered title on the left and a compact
-/// double-chevron indicator tightly aligned near the trailing edge of a filter capsule.
+/// Borderless `NSPopUpButtonCell` drawing a leading monochrome SF Symbol, vertically centered title,
+/// and a trailing chevron (or inline `×` clear glyph when a filter is active) inside a ghost rounded control.
 private final class FilterPopUpButtonCell: NSPopUpButtonCell {
-    private static let leadingPadding: CGFloat = 10
-    private static let chevronWidth: CGFloat = 10
-    private static let trailingPadding: CGFloat = 8
-    private static let titleChevronGap: CGFloat = 6
+    private static let leadingPadding: CGFloat = 8
+    private static let leadingIconSize: CGFloat = 12
+    private static let leadingIconGap: CGFloat = 5
+    private static let trailingIconSize: CGFloat = 10
+    private static let trailingPadding: CGFloat = 7
+    private static let titleTrailingGap: CGFloat = 5
 
     private static let chevronImage: NSImage? = {
-        let img = NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: nil)?
+        let img = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 8.5, weight: .semibold))
         img?.isTemplate = true
         return img
     }()
 
-    /// Foreground color used for both the selected title and the trailing chevron symbol.
-    var capsuleForegroundColor: NSColor = .labelColor
+    private static let clearImage: NSImage? = {
+        let img = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 8.0, weight: .bold))
+        img?.isTemplate = true
+        return img
+    }()
+
+    /// Optional leading SF Symbol rendered before the popup title (e.g. `clock` or `macwindow`).
+    var leadingSymbolImage: NSImage?
+    /// Foreground ink color used for leading icon, title text, and trailing indicator.
+    var capsuleForegroundColor: NSColor = .secondaryLabelColor
+    /// When `true`, swaps the trailing chevron for an inline clear `×` indicator and switches font to semibold.
+    var showsClearIndicator: Bool = false
+    /// Optional closure supplying a concise closed-state caption (for example, omitting menu item counts).
+    var displayTitleProvider: (() -> String)?
+
+    /// Returns the hit-test rectangle covering the trailing clear `×` icon inside `bounds`.
+    /// - Parameter bounds: Full bounds of the hosting `FilterPopUpButton`.
+    /// - Returns: Generous trailing hit rectangle for one-click clearing when active.
+    func clearHitRect(in bounds: NSRect) -> NSRect {
+        let hitW = Self.trailingPadding + Self.trailingIconSize + Self.titleTrailingGap + 2
+        return NSRect(x: bounds.maxX - hitW, y: bounds.minY, width: hitW, height: bounds.height)
+    }
 
     override func drawBorderAndBackground(withFrame cellFrame: NSRect, in controlView: NSView) {
-        // Capsule fill and border are rendered by the hosting button's layer for crisp continuous curves.
+        // Fill and hairline border are rendered by the hosting button's layer for crisp continuous corners.
     }
 
     override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
-        let titleText = selectedItem?.title ?? title ?? ""
-        let resolvedFont = font ?? .systemFont(ofSize: 11, weight: .medium)
+        let titleText = displayTitleProvider?() ?? selectedItem?.title ?? title ?? ""
+        let baseSize = font?.pointSize ?? 11.5
+        let resolvedFont = NSFont.systemFont(ofSize: baseSize, weight: showsClearIndicator ? .semibold : .medium)
 
-        let chevronX = cellFrame.maxX - Self.trailingPadding - Self.chevronWidth
-        let maxTitleW = max(12, chevronX - Self.leadingPadding - Self.titleChevronGap)
+        var textStartX = cellFrame.minX + Self.leadingPadding
+        if let leadingSymbol = leadingSymbolImage {
+            let iconSize = leadingSymbol.size
+            let drawW = min(Self.leadingIconSize, iconSize.width)
+            let drawH = min(Self.leadingIconSize, iconSize.height)
+            let iconRect = NSRect(
+                x: textStartX + (Self.leadingIconSize - drawW) * 0.5,
+                y: cellFrame.minY + floor((cellFrame.height - drawH) * 0.5),
+                width: drawW,
+                height: drawH
+            )
+            drawTintedSymbol(leadingSymbol, in: iconRect, color: capsuleForegroundColor.withAlphaComponent(showsClearIndicator ? 0.95 : 0.85))
+            textStartX += Self.leadingIconSize + Self.leadingIconGap
+        }
+
+        let trailingX = cellFrame.maxX - Self.trailingPadding - Self.trailingIconSize
+        let maxTitleW = max(12, trailingX - textStartX - Self.titleTrailingGap)
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
@@ -275,36 +314,51 @@ private final class FilterPopUpButtonCell: NSPopUpButtonCell {
             .paragraphStyle: paragraph
         ]
         let attributed = NSAttributedString(string: titleText, attributes: attrs)
-        let measuredH = ceil(resolvedFont.ascender - resolvedFont.descender + resolvedFont.leading)
+        let measuredH = ceil(max(
+            resolvedFont.ascender - resolvedFont.descender + resolvedFont.leading,
+            attributed.size().height
+        ))
         let textY = cellFrame.minY + floor((cellFrame.height - measuredH) * 0.5)
-        let textRect = NSRect(x: cellFrame.minX + Self.leadingPadding, y: textY, width: maxTitleW, height: measuredH)
+        let textRect = NSRect(x: textStartX, y: textY, width: maxTitleW, height: measuredH)
         attributed.draw(in: textRect)
 
-        if let chevron = Self.chevronImage {
-            let iconSize = chevron.size
-            let drawW = min(Self.chevronWidth, iconSize.width)
-            let drawH = min(12, iconSize.height)
+        let trailingSymbol = showsClearIndicator ? Self.clearImage : Self.chevronImage
+        if let symbol = trailingSymbol {
+            let iconSize = symbol.size
+            let drawW = min(Self.trailingIconSize, iconSize.width)
+            let drawH = min(Self.trailingIconSize, iconSize.height)
             let iconRect = NSRect(
-                x: chevronX + (Self.chevronWidth - drawW) * 0.5,
+                x: trailingX + (Self.trailingIconSize - drawW) * 0.5,
                 y: cellFrame.minY + floor((cellFrame.height - drawH) * 0.5),
                 width: drawW,
                 height: drawH
             )
-            // Tint template chevron to match label color with subtle visual hierarchy.
-            let tinted = NSImage(size: iconRect.size, flipped: false) { dst in
-                chevron.draw(in: dst, from: .zero, operation: .sourceOver, fraction: 1.0)
-                self.capsuleForegroundColor.withAlphaComponent(0.72).setFill()
-                dst.fill(using: .sourceAtop)
-                return true
-            }
-            tinted.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            drawTintedSymbol(symbol, in: iconRect, color: capsuleForegroundColor.withAlphaComponent(showsClearIndicator ? 0.85 : 0.65))
         }
+    }
+
+    /// Draws a template SF Symbol tinted with `color`, preserving upright orientation inside flipped AppKit cells.
+    /// - Parameters:
+    ///   - symbol: Template `NSImage` to draw.
+    ///   - rect: Destination rect in the control's coordinate space.
+    ///   - color: Tint foreground color.
+    private func drawTintedSymbol(_ symbol: NSImage, in rect: NSRect, color: NSColor) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        let tinted = NSImage(size: rect.size, flipped: false) { dst in
+            symbol.draw(in: dst, from: .zero, operation: .sourceOver, fraction: 1.0)
+            color.setFill()
+            dst.fill(using: .sourceAtop)
+            return true
+        }
+        // `respectFlipped: true` keeps asymmetric SF Symbols (such as `chevron.down`) upright inside flipped NSPopUpButton cells.
+        tinted.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
     }
 }
 
-/// Compact capsule-styled dropdown button matching `PillButton` height and corner radius for filter row popups.
+/// Borderless ghost dropdown button for secondary date and source-app filters in the collapsible filter strip.
+/// Remains visually quiet at rest, adopts a soft accent plate when active, and supports one-click clearing via its trailing `×`.
 private final class FilterPopUpButton: NSPopUpButton {
-    /// Highlights the capsule subtly when a non-default date or application filter is active.
+    /// Highlights the control with a soft tinted plate and switches the trailing indicator to a clickable `×` when active.
     var isFilterActive: Bool = false {
         didSet {
             guard oldValue != isFilterActive else { return }
@@ -312,21 +366,33 @@ private final class FilterPopUpButton: NSPopUpButton {
         }
     }
 
+    /// Invoked when the user clicks the trailing `×` clear indicator on an active filter popup.
+    var onClearFilter: (() -> Void)?
+
+    /// Optional closure supplying a compact closed-state title without dropdown count suffixes.
+    var displayTitleProvider: (() -> String)? {
+        didSet {
+            (cell as? FilterPopUpButtonCell)?.displayTitleProvider = displayTitleProvider
+            needsDisplay = true
+        }
+    }
+
+    private var leadingSymbolName: String?
     private var isHovered: Bool = false
     private var hoverTrackingArea: NSTrackingArea?
 
-    /// Initializes a 23pt capsule popup with custom title/chevron alignment and hover tracking.
+    /// Initializes a 24pt borderless ghost popup button with custom symbol/chevron rendering and hover tracking.
     override init(frame frameRect: NSRect, pullsDown flag: Bool) {
         super.init(frame: frameRect, pullsDown: flag)
         let customCell = FilterPopUpButtonCell(textCell: "", pullsDown: flag)
-        customCell.font = .systemFont(ofSize: 11, weight: .medium)
+        customCell.font = .systemFont(ofSize: 11.5, weight: .medium)
         customCell.controlSize = .small
         customCell.isBordered = false
         cell = customCell
 
         isBordered = false
         wantsLayer = true
-        layer?.cornerRadius = 11.5
+        layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 0.5
         updateCapsuleAppearance()
@@ -335,6 +401,17 @@ private final class FilterPopUpButton: NSPopUpButton {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    /// Configures the leading monochrome SF Symbol shown before the popup title.
+    /// - Parameter symbolName: SF Symbol identifier (e.g. `"clock"` or `"macwindow"`).
+    func setLeadingSymbol(_ symbolName: String) {
+        leadingSymbolName = symbolName
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+        img?.isTemplate = true
+        (cell as? FilterPopUpButtonCell)?.leadingSymbolImage = img
+        needsDisplay = true
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -371,23 +448,36 @@ private final class FilterPopUpButton: NSPopUpButton {
         updateCapsuleAppearance(animated: true)
     }
 
-    /// Computes a tight capsule width fitted to the currently selected item's title (accurate for CJK and Latin),
-    /// ensuring the trailing chevron stays close to the label instead of floating far away.
+    override func mouseDown(with event: NSEvent) {
+        if isFilterActive,
+           let popupCell = cell as? FilterPopUpButtonCell,
+           onClearFilter != nil {
+            let localPoint = convert(event.locationInWindow, from: nil)
+            if popupCell.clearHitRect(in: bounds).contains(localPoint) {
+                onClearFilter?()
+                return
+            }
+        }
+        super.mouseDown(with: event)
+    }
+
+    /// Computes a tight width fitted to the displayed title, leading icon, and trailing indicator.
     /// - Parameters:
     ///   - minWidth: Minimum allowed button width in points.
     ///   - maxWidth: Maximum allowed button width in points.
     /// - Returns: Clamped width in points.
     func preferredWidth(minWidth: CGFloat, maxWidth: CGFloat) -> CGFloat {
-        let titleText = selectedItem?.title ?? title
-        let resolvedFont = font ?? .systemFont(ofSize: 11, weight: .medium)
+        let titleText = displayTitleProvider?() ?? selectedItem?.title ?? title
+        let baseSize = font?.pointSize ?? 11.5
+        let resolvedFont = NSFont.systemFont(ofSize: baseSize, weight: isFilterActive ? .semibold : .medium)
         let textW = ceil((titleText as NSString).size(withAttributes: [.font: resolvedFont]).width)
-        // 10pt leading + text + 6pt gap + 10pt chevron + 8pt trailing = 34pt chrome.
-        return min(maxWidth, max(minWidth, textW + 34))
+        let iconExtra: CGFloat = leadingSymbolName == nil ? 0 : 17
+        // 8pt leading + optional 17pt icon/gap + text + 5pt gap + 10pt trailing + 7pt trailing pad = 30pt base chrome.
+        return min(maxWidth, max(minWidth, textW + 30 + iconExtra))
     }
 
-    /// Refreshes capsule fill, border, and foreground ink for the current active/hover/appearance state.
+    /// Refreshes ghost/active background, hairline border, and foreground ink for the current appearance state.
     func updateCapsuleAppearance(animated: Bool = false) {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         effectiveAppearance.performAsCurrentDrawingAppearance {
             CATransaction.begin()
             if animated {
@@ -400,25 +490,45 @@ private final class FilterPopUpButton: NSPopUpButton {
             let fg: NSColor
             if isFilterActive {
                 let accent = NSColor.controlAccentColor
-                layer?.backgroundColor = accent.withAlphaComponent(isHovered ? (isDark ? 0.28 : 0.18) : (isDark ? 0.22 : 0.13)).cgColor
-                layer?.borderColor = accent.withAlphaComponent(isDark ? 0.45 : 0.32).cgColor
-                fg = accent
+                let activeBg = isHovered
+                    ? Theme.ghostActiveBackgroundColor.blended(withFraction: 0.14, of: accent) ?? Theme.ghostActiveBackgroundColor
+                    : Theme.ghostActiveBackgroundColor
+                layer?.backgroundColor = activeBg.cgColor
+                layer?.borderColor = Theme.ghostActiveBorderColor.cgColor
+                fg = Theme.ghostActiveForegroundColor
             } else if isHovered {
-                layer?.backgroundColor = Theme.pillHoverColor.cgColor
-                layer?.borderColor = Theme.cardHoverBorderColor.cgColor
+                layer?.backgroundColor = Theme.ghostHoverBackgroundColor.cgColor
+                layer?.borderColor = NSColor.clear.cgColor
                 fg = .labelColor
             } else {
-                layer?.backgroundColor = Theme.pillBackgroundColor.cgColor
-                layer?.borderColor = Theme.pillBorderColor.cgColor
-                fg = .labelColor
+                layer?.backgroundColor = NSColor.clear.cgColor
+                layer?.borderColor = NSColor.clear.cgColor
+                fg = .secondaryLabelColor
             }
             CATransaction.commit()
 
             if let popupCell = cell as? FilterPopUpButtonCell {
                 popupCell.capsuleForegroundColor = fg
+                popupCell.showsClearIndicator = isFilterActive
             }
             needsDisplay = true
         }
+    }
+}
+
+/// Objective-C-compatible wrapper passed via `NSMenuItem.representedObject` for source-app popup entries,
+/// pairing the bundle identifier with its clean app name (without dropdown count suffix).
+private final class SourceAppMenuEntry {
+    let bundleID: String
+    let appName: String
+
+    /// Creates a source-app popup entry.
+    /// - Parameters:
+    ///   - bundleID: Application bundle identifier used for filtering.
+    ///   - appName: Display name shown cleanly inside the closed popup button.
+    init(bundleID: String, appName: String) {
+        self.bundleID = bundleID
+        self.appName = appName
     }
 }
 
@@ -450,20 +560,60 @@ private final class NonInteractiveView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-/// Flipped pill button with continuous superellipse corners, hover tint, and crisp solid active capsule styling.
-private final class PillButton: NSButton {
-    var normalBackground: NSColor = Theme.pillBackgroundColor {
-        didSet { updateAppearanceColors() }
+/// Text label that passes all pointer hit-tests through to its enclosing button or search container.
+private final class NonInteractiveTextField: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Subtle non-interactive keycap hint (`⌘F`) rendered inside the trailing edge of the unfocused empty search capsule.
+private final class SearchKeycapView: NSView {
+    private let label = NonInteractiveTextField(labelWithString: "⌘F")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 4.5
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+
+        label.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        label.alignment = .center
+        label.lineBreakMode = .byClipping
+        addSubview(label)
+        updateAppearance()
     }
-    var activeBackground: NSColor = NSColor.controlAccentColor {
-        didSet { updateAppearanceColors() }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
     }
-    var normalForeground: NSColor = .labelColor {
-        didSet { updateAppearanceColors() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
     }
-    var activeForeground: NSColor = .white {
-        didSet { updateAppearanceColors() }
+
+    override func layout() {
+        super.layout()
+        let h: CGFloat = 13
+        label.frame = NSRect(x: 0, y: floor((bounds.height - h) * 0.5), width: bounds.width, height: h)
     }
+
+    /// Updates fill, border, and foreground ink for the active Aqua or Dark Aqua appearance.
+    func updateAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = Theme.keycapBackgroundColor.cgColor
+            layer?.borderColor = Theme.keycapBorderColor.cgColor
+            label.textColor = .secondaryLabelColor
+        }
+    }
+}
+
+/// Frameless segmented scope tab button living inside ClipJet's centered morphing-glass track.
+/// Renders optional pinboard color dot and weakened tabular item count, plus drag-and-drop guides and right-click menus.
+private final class SegmentedTabButton: NSButton {
     var isActive: Bool = false {
         didSet {
             guard oldValue != isActive else { return }
@@ -474,12 +624,13 @@ private final class PillButton: NSButton {
         didSet {
             dotView.isHidden = (dotColor == nil)
             updateAppearanceColors()
+            invalidateIntrinsicContentSize()
             needsLayout = true
         }
     }
     var onRightClick: ((NSEvent) -> NSMenu?)?
     var dropHighlightColor: NSColor?
-    /// Highlights the pill with a subtle dashed guide border while the user drags a card across the shelf.
+    /// Highlights this tab with a subtle dashed guide while dragging a clipboard card across the shelf.
     var isDropGuideActive: Bool = false {
         didSet {
             guard oldValue != isDropGuideActive else { return }
@@ -497,31 +648,26 @@ private final class PillButton: NSButton {
         }
     }
 
-    private let dotView = NSView()
-    private let centerIconView = NonInteractiveIconView()
+    private let dotView = NonInteractiveView()
+    private let captionLabel = NonInteractiveTextField(labelWithString: "")
     private let dropGuideLayer = CAShapeLayer()
-    private var rawTitle: String = ""
-    private var isIconOnly: Bool = false
+    private var tabName: String = ""
+    private var badgeCount: Int?
     private var isHovered: Bool = false
     private var isDropTargeted: Bool = false
     private var hoverTrackingArea: NSTrackingArea?
-    private var lastShadowBounds: NSRect = .zero
+    private var lastBounds: NSRect = .zero
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         isBordered = false
         bezelStyle = .regularSquare
         setButtonType(.momentaryChange)
+        title = ""
         wantsLayer = true
         layer?.cornerRadius = 11.5
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = false
-        layer?.borderWidth = 0.5
-        layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowRadius = 1.5
-        layer?.shadowOffset = CGSize(width: 0, height: -0.5)
-        font = .systemFont(ofSize: 11.5, weight: .medium)
-        contentTintColor = normalForeground
 
         dropGuideLayer.fillColor = nil
         dropGuideLayer.lineWidth = 1.15
@@ -530,21 +676,37 @@ private final class PillButton: NSButton {
         layer?.addSublayer(dropGuideLayer)
 
         dotView.wantsLayer = true
-        dotView.layer?.cornerRadius = 3.5
+        dotView.layer?.cornerRadius = 3
         dotView.layer?.cornerCurve = .continuous
         dotView.isHidden = true
         addSubview(dotView)
 
-        centerIconView.imageScaling = .scaleNone
-        centerIconView.imageAlignment = .alignCenter
-        centerIconView.isHidden = true
-        addSubview(centerIconView)
+        captionLabel.usesSingleLineMode = true
+        captionLabel.lineBreakMode = .byTruncatingTail
+        captionLabel.maximumNumberOfLines = 1
+        addSubview(captionLabel)
+
         updateAppearanceColors()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    /// Configures the tab's primary label and optional secondary tabular count badge.
+    /// - Parameters:
+    ///   - name: Visible scope or pinboard name.
+    ///   - count: Optional positive item count rendered in smaller tertiary digits (`nil` or `<= 0` omitted).
+    func configure(name: String, count: Int? = nil) {
+        tabName = name
+        badgeCount = (count ?? 0) > 0 ? count : nil
+        let spoken = badgeCount.map { "\(name) \($0)" } ?? name
+        setAccessibilityTitle(spoken)
+        setAccessibilityLabel(spoken)
+        updateAppearanceColors()
+        invalidateIntrinsicContentSize()
+        needsLayout = true
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -557,7 +719,6 @@ private final class PillButton: NSButton {
         if let existing = hoverTrackingArea {
             removeTrackingArea(existing)
         }
-        // `.activeAlways` ensures pill hover responds even when the non-activating shelf is shown.
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -584,21 +745,14 @@ private final class PillButton: NSButton {
 
     override func layout() {
         super.layout()
-        if bounds != lastShadowBounds {
-            lastShadowBounds = bounds
+        if bounds != lastBounds {
+            lastBounds = bounds
             let radius = bounds.height * 0.5
             let guideRect = bounds.insetBy(dx: 0.75, dy: 0.75)
             let guideRadius = max(0, guideRect.height * 0.5)
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer?.cornerRadius = radius
-            layer?.cornerCurve = isIconOnly ? .circular : .continuous
-            layer?.shadowPath = CGPath(
-                roundedRect: bounds,
-                cornerWidth: radius,
-                cornerHeight: radius,
-                transform: nil
-            )
             dropGuideLayer.frame = bounds
             dropGuideLayer.path = CGPath(
                 roundedRect: guideRect,
@@ -608,13 +762,35 @@ private final class PillButton: NSButton {
             )
             CATransaction.commit()
         }
+
+        let trailingPad: CGFloat = 8
+        let textX: CGFloat
         if !dotView.isHidden {
-            dotView.frame = NSRect(x: 9, y: (bounds.height - 7) * 0.5, width: 7, height: 7)
+            dotView.frame = NSRect(x: 10, y: floor((bounds.height - 6) * 0.5), width: 6, height: 6)
+            textX = 19
+        } else {
+            textX = 8
         }
-        if !centerIconView.isHidden {
-            // Offset +0.5pt in flipped `NSButton` coordinates to compensate for SF Symbol bitmap padding (exact pixel symmetry).
-            centerIconView.frame = NSRect(x: 0, y: 0.5, width: bounds.width, height: bounds.height)
-        }
+        let cellSize = measuredCaptionCellSize()
+        let labelH = min(bounds.height, max(15, ceil(cellSize.height)))
+        let labelW = max(10, bounds.width - textX - trailingPad)
+        captionLabel.frame = NSRect(x: textX, y: floor((bounds.height - labelH) * 0.5), width: labelW, height: labelH)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        // Measure full `NSTextFieldCell.cellSize` (+2pt rounding margin) so internal 4pt cell padding never truncates CJK text.
+        let cellW = ceil(measuredCaptionCellSize().width) + 2
+        let leadingSpace: CGFloat = dotColor == nil ? 8 : 19
+        let trailingSpace: CGFloat = 8
+        return NSSize(width: leadingSpace + cellW + trailingSpace, height: 23)
+    }
+
+    /// Computes the exact unconstrained cell size of `captionLabel` including AppKit's internal line-fragment padding.
+    private func measuredCaptionCellSize() -> NSSize {
+        captionLabel.attributedStringValue = buildAttributedCaption()
+        return captionLabel.cell?.cellSize(
+            forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 100)
+        ) ?? captionLabel.intrinsicContentSize
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -664,73 +840,28 @@ private final class PillButton: NSButton {
         return accepted
     }
 
-    override var intrinsicContentSize: NSSize {
-        if isIconOnly {
-            return NSSize(width: 23, height: 23)
+    private func buildAttributedCaption() -> NSAttributedString {
+        let primaryColor: NSColor = (isActive || isHovered || isDropTargeted) ? .labelColor : .secondaryLabelColor
+        let nameFont = NSFont.systemFont(ofSize: 12, weight: isActive ? .semibold : .medium)
+        let result = NSMutableAttributedString(
+            string: tabName,
+            attributes: [.font: nameFont, .foregroundColor: primaryColor]
+        )
+        if let count = badgeCount {
+            let countColor: NSColor = isActive ? .secondaryLabelColor : .tertiaryLabelColor
+            let countFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
+            result.append(NSAttributedString(
+                string: " \(count)",
+                attributes: [.font: countFont, .foregroundColor: countColor]
+            ))
         }
-        let base = super.intrinsicContentSize
-        let dotExtra: CGFloat = dotColor == nil ? 0 : 12
-        return NSSize(width: base.width + 20 + dotExtra, height: 23)
+        return result
     }
 
-    /// Configures the pill as an equal-width circular icon button with a geometrically centered SF Symbol,
-    /// avoiding text-glyph baseline drop on punctuation characters such as `"+"`.
-    /// - Parameters:
-    ///   - symbolName: SF Symbol identifier.
-    ///   - pointSize: Symbol point size.
-    ///   - weight: Symbol stroke weight.
-    ///   - accessibilityDescription: Spoken description for VoiceOver.
-    func applyCenterSymbol(
-        _ symbolName: String,
-        pointSize: CGFloat = 11.5,
-        weight: NSFont.Weight = .semibold,
-        accessibilityDescription: String? = nil
-    ) {
-        isIconOnly = true
-        rawTitle = ""
-        title = ""
-        attributedTitle = NSAttributedString()
-        dotColor = nil
-
-        if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: accessibilityDescription)?
-            .withSymbolConfiguration(.init(pointSize: pointSize, weight: weight)) {
-            // Reset alignmentRect to the exact bitmap bounds so AppKit centers the symbol optically and geometrically.
-            symbol.isTemplate = true
-            symbol.alignmentRect = NSRect(origin: .zero, size: symbol.size)
-            centerIconView.image = symbol
-        }
-        centerIconView.isHidden = false
-        layer?.cornerCurve = .circular
-        updateAppearanceColors()
-        invalidateIntrinsicContentSize()
-        needsLayout = true
-    }
-
-    /// Updates the pill caption while preserving the leading spacer reserved for an optional color dot.
-    /// Always respects `isActive` so localization updates never overwrite an active pill's foreground color.
-    /// - Parameters:
-    ///   - text: Display label text.
-    ///   - foreground: Fallback foreground color used when the pill is inactive.
-    func applyTitle(_ text: String, foreground: NSColor) {
-        isIconOnly = false
-        centerIconView.isHidden = true
-        rawTitle = text
-        let resolvedFG = isActive ? activeForeground : foreground
-        let baseSize = font?.pointSize ?? 11.5
-        let resolvedFont = NSFont.systemFont(ofSize: baseSize, weight: isActive ? .semibold : .medium)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: resolvedFont,
-            .foregroundColor: resolvedFG
-        ]
-        let prefix = dotColor == nil ? "" : "   "
-        attributedTitle = NSAttributedString(string: prefix + text, attributes: attrs)
-    }
-
-    private func updateAppearanceColors(animated: Bool = false) {
+    /// Refreshes label contrast, pinboard dot color, and drag-and-drop highlight borders.
+    func updateAppearanceColors(animated: Bool = false) {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let fg = isActive ? activeForeground : normalForeground
-
             CATransaction.begin()
             if animated {
                 CATransaction.setAnimationDuration(0.11)
@@ -740,65 +871,284 @@ private final class PillButton: NSButton {
             }
 
             let showDropGuide = isDropGuideActive && !isDropTargeted && (onAcceptItemIDsDrop != nil)
-            let dropColor = dropHighlightColor ?? dotColor ?? activeBackground
+            let dropColor = dropHighlightColor ?? dotColor ?? NSColor.controlAccentColor
 
             if isDropTargeted {
                 dropGuideLayer.isHidden = true
-                layer?.backgroundColor = dropColor.withAlphaComponent(isDark ? 0.34 : 0.20).cgColor
-                layer?.borderWidth = 1.75
+                layer?.backgroundColor = dropColor.withAlphaComponent(isDark ? 0.30 : 0.18).cgColor
+                layer?.borderWidth = 1.5
                 layer?.borderColor = dropColor.cgColor
-                layer?.shadowOpacity = isDark ? 0.24 : 0.12
-            } else if isActive {
-                // Crisp solid active capsule with a restrained neutral contact shadow (no colored ambient smudge).
-                let fill = isHovered
-                    ? (activeBackground.blended(withFraction: 0.08, of: .white) ?? activeBackground)
-                    : activeBackground
-                layer?.backgroundColor = fill.cgColor
-                layer?.borderWidth = showDropGuide ? 0 : 0.5
-                layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.16 : 0.22).cgColor
-                layer?.shadowOpacity = isDark ? 0.14 : 0.06
-                dropGuideLayer.isHidden = !showDropGuide
-                if showDropGuide {
-                    dropGuideLayer.strokeColor = NSColor.white.withAlphaComponent(isDark ? 0.65 : 0.80).cgColor
-                }
             } else if showDropGuide {
+                dropGuideLayer.isHidden = false
+                dropGuideLayer.strokeColor = dropColor.withAlphaComponent(isDark ? 0.78 : 0.68).cgColor
                 layer?.backgroundColor = dropColor.withAlphaComponent(isDark ? 0.13 : 0.08).cgColor
                 layer?.borderWidth = 0
                 layer?.borderColor = nil
-                layer?.shadowOpacity = 0
-                dropGuideLayer.isHidden = false
-                dropGuideLayer.strokeColor = dropColor.withAlphaComponent(isDark ? 0.78 : 0.68).cgColor
-            } else if isHovered {
-                dropGuideLayer.isHidden = true
-                layer?.backgroundColor = Theme.pillHoverColor.cgColor
-                layer?.borderWidth = 0.5
-                layer?.borderColor = Theme.cardHoverBorderColor.cgColor
-                layer?.shadowOpacity = 0
             } else {
                 dropGuideLayer.isHidden = true
-                layer?.backgroundColor = normalBackground.cgColor
-                layer?.borderWidth = 0.5
-                layer?.borderColor = Theme.pillBorderColor.cgColor
-                layer?.shadowOpacity = 0
+                layer?.backgroundColor = NSColor.clear.cgColor
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
             }
 
-            // Flip colored dot to translucent foreground on active pills so it stays visible over matching fill.
             if let dotColor {
-                dotView.layer?.backgroundColor = (isActive ? activeForeground.withAlphaComponent(0.90) : dotColor).cgColor
+                dotView.layer?.backgroundColor = dotColor.cgColor
             }
             CATransaction.commit()
 
-            contentTintColor = fg
-            centerIconView.contentTintColor = fg
-            if !rawTitle.isEmpty {
-                applyTitle(rawTitle, foreground: fg)
+            captionLabel.attributedStringValue = buildAttributedCaption()
+        }
+    }
+}
+
+/// Borderless ghost button combining a crisp monochrome SF Symbol and concise label for filter toggles,
+/// content-type chips, and inline filter actions. Visually silent at rest; adopts a soft accent plate when active.
+private final class GhostFilterButton: NSButton {
+    /// Controls the button's corner silhouette (full capsule for top-bar filter toggle vs 7pt rounded rect for filter-row chips).
+    enum CornerStyle {
+        case roundedRect(CGFloat)
+        case capsule
+    }
+
+    var cornerStyle: CornerStyle = .roundedRect(7) {
+        didSet {
+            needsLayout = true
+            updateAppearance()
+        }
+    }
+
+    var controlHeight: CGFloat = 24 {
+        didSet {
+            invalidateIntrinsicContentSize()
+            needsLayout = true
+        }
+    }
+
+    var isActive: Bool = false {
+        didSet {
+            guard oldValue != isActive else { return }
+            updateAppearance(animated: true)
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    private let iconView = NonInteractiveIconView()
+    private let labelField = NonInteractiveTextField(labelWithString: "")
+    private var symbolName: String?
+    private var symbolPointSize: CGFloat = 11.5
+    private var captionText: String = ""
+    private var isHovered: Bool = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        bezelStyle = .regularSquare
+        setButtonType(.momentaryChange)
+        title = ""
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+
+        iconView.imageScaling = .scaleNone
+        iconView.imageAlignment = .alignCenter
+        iconView.isHidden = true
+        addSubview(iconView)
+
+        labelField.usesSingleLineMode = true
+        labelField.lineBreakMode = .byTruncatingTail
+        labelField.maximumNumberOfLines = 1
+        addSubview(labelField)
+
+        updateAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    /// Configures the monochrome SF Symbol and caption displayed inside the ghost button.
+    /// - Parameters:
+    ///   - title: Visible button label.
+    ///   - symbolName: Optional SF Symbol name rendered before `title`.
+    ///   - symbolPointSize: Point size used for the leading SF Symbol.
+    func configure(title text: String, symbolName: String? = nil, symbolPointSize: CGFloat = 11.5) {
+        captionText = text
+        self.symbolName = symbolName
+        self.symbolPointSize = symbolPointSize
+        setAccessibilityTitle(text)
+        setAccessibilityLabel(text)
+        applySymbolImage()
+        updateAppearance()
+        invalidateIntrinsicContentSize()
+        needsLayout = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        guard !isHovered else { return }
+        isHovered = true
+        updateAppearance(animated: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        guard isHovered else { return }
+        isHovered = false
+        updateAppearance(animated: true)
+    }
+
+    override func layout() {
+        super.layout()
+        let radius: CGFloat
+        switch cornerStyle {
+        case .roundedRect(let r): radius = r
+        case .capsule: radius = bounds.height * 0.5
+        }
+        if layer?.cornerRadius != radius {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.cornerRadius = radius
+            CATransaction.commit()
+        }
+
+        let horizontalPad: CGFloat = horizontalPadding
+        let trailingPad: CGFloat = horizontalPad - 2
+        let textX: CGFloat
+        if !iconView.isHidden {
+            let iconBox: CGFloat = 14
+            iconView.frame = NSRect(x: horizontalPad, y: floor((bounds.height - iconBox) * 0.5), width: iconBox, height: iconBox)
+            textX = horizontalPad + iconBox + 2.5
+        } else {
+            textX = horizontalPad - 2
+        }
+        let cellSize = measuredLabelCellSize()
+        let labelH = min(bounds.height, max(15, ceil(cellSize.height)))
+        let labelW = max(8, bounds.width - textX - trailingPad)
+        labelField.frame = NSRect(x: textX, y: floor((bounds.height - labelH) * 0.5), width: labelW, height: labelH)
+    }
+
+    override var intrinsicContentSize: NSSize {
+        // Measure full `NSTextFieldCell.cellSize` (+2pt rounding margin) so internal 4pt cell padding never truncates CJK text.
+        let cellW = ceil(measuredLabelCellSize().width) + 2
+        let horizontalPad = horizontalPadding
+        let trailingPad = horizontalPad - 2
+        let leadingSpace: CGFloat = symbolName == nil ? (horizontalPad - 2) : (horizontalPad + 14 + 2.5)
+        return NSSize(width: leadingSpace + cellW + trailingPad, height: controlHeight)
+    }
+
+    /// Computes the exact unconstrained cell size of `labelField` including AppKit's internal line-fragment padding.
+    private func measuredLabelCellSize() -> NSSize {
+        labelField.font = currentFont()
+        labelField.stringValue = captionText
+        return labelField.cell?.cellSize(
+            forBounds: NSRect(x: 0, y: 0, width: 10_000, height: 100)
+        ) ?? labelField.intrinsicContentSize
+    }
+
+    private var horizontalPadding: CGFloat {
+        switch cornerStyle {
+        case .capsule: return 10
+        case .roundedRect: return 8
+        }
+    }
+
+    private func currentFont() -> NSFont {
+        let size: CGFloat = controlHeight >= 27 ? 12 : 11.5
+        return .monospacedDigitSystemFont(ofSize: size, weight: isActive ? .semibold : .medium)
+    }
+
+    private func applySymbolImage() {
+        guard let symbolName else {
+            iconView.image = nil
+            iconView.isHidden = true
+            return
+        }
+        let weight: NSFont.Weight = isActive ? .semibold : .medium
+        if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: symbolPointSize, weight: weight)) {
+            symbol.isTemplate = true
+            symbol.alignmentRect = NSRect(origin: .zero, size: symbol.size)
+            iconView.image = symbol
+            iconView.isHidden = false
+        } else {
+            iconView.image = nil
+            iconView.isHidden = true
+        }
+    }
+
+    /// Refreshes ghost/active background, hairline border, and icon/label ink colors.
+    func updateAppearance(animated: Bool = false) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            CATransaction.begin()
+            if animated {
+                CATransaction.setAnimationDuration(0.11)
+                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            } else {
+                CATransaction.setDisableActions(true)
             }
+
+            let fg: NSColor
+            if isActive {
+                let accent = NSColor.controlAccentColor
+                let fill = isHovered
+                    ? (Theme.ghostActiveBackgroundColor.blended(withFraction: 0.14, of: accent) ?? Theme.ghostActiveBackgroundColor)
+                    : Theme.ghostActiveBackgroundColor
+                layer?.backgroundColor = fill.cgColor
+                layer?.borderColor = Theme.ghostActiveBorderColor.cgColor
+                fg = Theme.ghostActiveForegroundColor
+            } else if isHovered {
+                layer?.backgroundColor = Theme.ghostHoverBackgroundColor.cgColor
+                layer?.borderColor = NSColor.clear.cgColor
+                fg = .labelColor
+            } else {
+                layer?.backgroundColor = NSColor.clear.cgColor
+                layer?.borderColor = NSColor.clear.cgColor
+                fg = .secondaryLabelColor
+            }
+            CATransaction.commit()
+
+            applySymbolImage()
+            iconView.contentTintColor = fg
+            labelField.font = currentFont()
+            labelField.textColor = fg
+            labelField.stringValue = captionText
         }
     }
 }
 
 /// Compact macOS toolbar icon button with soft continuous-corner hover plate for the non-activating shelf.
 private final class ToolbarIconButton: NSButton {
+    /// When `true`, renders a full circular hover plate and drop-guide outline instead of a 7pt rounded square.
+    var isCircular: Bool = false {
+        didSet {
+            guard oldValue != isCircular else { return }
+            lastGuideBounds = .zero
+            needsLayout = true
+        }
+    }
     var baseTintColor: NSColor = .secondaryLabelColor {
         didSet { updateHoverStyle() }
     }
@@ -890,14 +1240,18 @@ private final class ToolbarIconButton: NSButton {
         super.layout()
         if bounds != lastGuideBounds {
             lastGuideBounds = bounds
+            let cornerR: CGFloat = isCircular ? bounds.height * 0.5 : 7
             let guideRect = bounds.insetBy(dx: 0.75, dy: 0.75)
+            let guideR: CGFloat = isCircular ? max(0, guideRect.height * 0.5) : 6.25
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            layer?.cornerRadius = cornerR
+            layer?.cornerCurve = isCircular ? .circular : .continuous
             dropGuideLayer.frame = bounds
             dropGuideLayer.path = CGPath(
                 roundedRect: guideRect,
-                cornerWidth: 6.25,
-                cornerHeight: 6.25,
+                cornerWidth: guideR,
+                cornerHeight: guideR,
                 transform: nil
             )
             CATransaction.commit()
@@ -1015,7 +1369,7 @@ private final class ToolbarIconButton: NSButton {
                 layer?.borderColor = nil
             } else {
                 dropGuideLayer.isHidden = true
-                layer?.backgroundColor = isHovered ? Theme.pillHoverColor.cgColor : NSColor.clear.cgColor
+                layer?.backgroundColor = isHovered ? Theme.ghostHoverBackgroundColor.cgColor : NSColor.clear.cgColor
                 layer?.borderWidth = 0
                 layer?.borderColor = nil
             }
@@ -2151,10 +2505,12 @@ private final class SearchSyntaxPopoverViewController: NSViewController {
         root.addSubview(subtitleLabel)
         cursorY += 22
 
-        // Build source app token row always including `app:Safari` plus recent single-word apps.
+        // Build source app token row always including `app:Safari` plus recent apps (quoting names with spaces).
         var appTokens: [String] = ["app:Safari"]
         for name in appSuggestions {
-            let candidate = "app:\(name)"
+            let candidate = name.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+                ? "app:\"\(name)\""
+                : "app:\(name)"
             if !appTokens.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
                 appTokens.append(candidate)
             }
@@ -2245,6 +2601,16 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     var stackBadgeCountValue: Int { stackBadgeCount }
     /// Whether the Shelf's Paste Stack toolbar button currently renders the active red recording indicator.
     var isStackRecordingIndicatorActive: Bool { stackIsRecording }
+    /// Whether the collapsible secondary ghost filter bar is currently expanded.
+    var isFilterRowExpandedValue: Bool { isFilterRowExpanded }
+    /// Number of active structured filters (content types + date range + source app).
+    var activeFilterCountValue: Int { activeFilterCount() }
+    /// Current active type filter set (exposed internally for behavioral unit tests).
+    var activeTypesValue: Set<ClipboardItemType> { activeTypes }
+    /// Current centered segmented navigation track frame inside `topBarView` (exposed internally for layout tests).
+    var tabTrackFrameInTopBar: NSRect { tabTrackBackgroundView.frame }
+    /// Current top bar width (exposed internally for centering geometry tests).
+    var topBarWidthForTesting: CGFloat { topBarView.bounds.width }
 
     private let store: ClipJetStore
     private let pasteService: PasteService
@@ -2257,33 +2623,44 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     private let outerEdgeBorder = NSView()
     private let outerEdgeHighlight = NSView()
 
-    // Top bar chrome
+    // Top bar chrome (46pt: left Search + Filter toggle, centered Morphing Glass tabs + +, right quiet count & tools)
     private let topBarView = NSView()
     private let searchPillContainer = NSView()
     private let searchField = NSSearchField()
+    private let searchKeycapView = SearchKeycapView()
     private let searchSyntaxHelpButton = ToolbarIconButton()
+    private let filterToggleButton = GhostFilterButton()
+    private let quickClearFilterButton = ToolbarIconButton()
+    private let tabTrackBackgroundView = NSView()
     private let tabScrollView = HorizontalScrollView()
     private let tabContainerView = NSView()
-    private var tabButtons: [PillButton] = []
-    private let addPinboardButton = PillButton()
-    private let countBadgeView = NSView()
+    private let tabThumbLayer = CALayer()
+    private let tabHistorySeparator = NSView()
+    private var tabButtons: [SegmentedTabButton] = []
+    private let addPinboardButton = ToolbarIconButton()
     private let countLabel = NSTextField(labelWithString: "0")
+    private let toolsSeparator = NSView()
     private let stackButton = ToolbarIconButton()
     private let settingsButton = ToolbarIconButton()
     private let quitButton = ToolbarIconButton()
     private let topDivider = NSView()
 
-    // Filter chip row
+    // Collapsible ghost filter strip (32pt, hidden by default and toggled via Filter button or ⌘L)
     private let filterRowView = NSView()
     private let typeChipScrollView = HorizontalScrollView()
     private let typeChipContainerView = NSView()
-    private var typeChipButtons: [ClipboardItemType?: PillButton] = [:]
+    private var typeChipButtons: [ClipboardItemType?: GhostFilterButton] = [:]
     private let filterSeparator = NSView()
     private let datePopup = FilterPopUpButton(frame: .zero, pullsDown: false)
     private let appPopup = FilterPopUpButton(frame: .zero, pullsDown: false)
-    private let jumpToHistoryButton = NSButton(title: "", target: nil, action: nil)
-    private let resetFiltersButton = NSButton(title: "", target: nil, action: nil)
+    private let jumpToHistoryButton = GhostFilterButton()
+    private let resetFiltersButton = GhostFilterButton()
     private let filterDivider = NSView()
+    private var isFilterRowExpanded: Bool = false
+
+    private static let topBarHeight: CGFloat = 46
+    private static let filterRowHeight: CGFloat = 32
+    private static let statusBarHeight: CGFloat = 26
 
     // Inline Accessibility guidance banner shown while direct paste lacks permission
     private let accessibilityBannerView = NSView()
@@ -2948,7 +3325,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         applyAppearanceToChrome(rebuildTabs: false)
         applyLocalization()
         let dims = Theme.cardDimensions(for: settings.cardSize)
-        let extraBannerH: CGFloat = isAccessibilityBannerVisible ? (Self.accessibilityBannerHeight + 1) : 0
+        let extraH = extraChromeHeight()
 
         if isVisible, let screen = resolvedTargetScreen() ?? panel.screen ?? NSScreen.main {
             let target = visiblePanelFrame(on: screen)
@@ -2957,7 +3334,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             }
         } else {
             var frame = panel.frame
-            let targetHeight = dims.panelHeight + extraBannerH
+            let targetHeight = dims.panelHeight + extraH
             if frame.size.height != targetHeight {
                 frame.size.height = targetHeight
                 panel.setFrame(frame, display: false)
@@ -2993,17 +3370,21 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     }
 
     private func applyLocalization() {
-        searchField.placeholderString = L10n.text(
-            "Search history… (type:code app:Safari date:today)",
-            zh: "搜索历史…（支持 type:code app:Safari date:today）"
-        )
+        searchField.placeholderString = L10n.text("Search clips…", zh: "搜索剪贴板…")
         searchSyntaxHelpButton.toolTip = L10n.text("Search filter syntax", zh: "搜索过滤语法速查")
+        filterToggleButton.toolTip = L10n.text("Toggle filters (⌘L)", zh: "展开/收起筛选栏 (⌘L)")
+        quickClearFilterButton.toolTip = L10n.text("Clear active filters (Esc)", zh: "清除已生效筛选 (Esc)")
         addPinboardButton.toolTip = L10n.text("New Pinboard (or drop cards here)", zh: "新建分类（可拖入卡片）")
         updateStackButtonTooltip()
         settingsButton.toolTip = L10n.text("Settings", zh: "设置")
         quitButton.toolTip = L10n.text("Quit ClipJet (⌘Q)", zh: "退出 ClipJet (⌘Q)")
         updateJumpToHistoryButtonTitle()
-        resetFiltersButton.title = L10n.text("Reset Filters", zh: "重置筛选")
+        resetFiltersButton.configure(
+            title: L10n.text("Reset", zh: "重置"),
+            symbolName: "arrow.counterclockwise",
+            symbolPointSize: 10.5
+        )
+        resetFiltersButton.toolTip = L10n.text("Reset all filters (Esc)", zh: "重置全部筛选 (Esc)")
         accessibilityBannerLabel.stringValue = L10n.text(
             "Direct paste needs Accessibility permission — items currently copy to clipboard only.",
             zh: "直接粘贴需要辅助功能权限 — 当前仅复制到剪贴板。"
@@ -3012,9 +3393,23 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         accessibilityDismissButton.toolTip = L10n.text("Dismiss for this session", zh: "本次会话不再提示")
         refreshShortcutHintText()
 
-        typeChipButtons[nil]?.applyTitle(L10n.text("All", zh: "全部"), foreground: .labelColor)
+        let typeTooltip = L10n.text(
+            "Click to switch · ⌘-click to multi-select",
+            zh: "单击切换 · 按住 ⌘ 点击多选"
+        )
+        typeChipButtons[nil]?.configure(
+            title: L10n.text("All", zh: "全部"),
+            symbolName: Self.symbolName(for: nil),
+            symbolPointSize: 11
+        )
+        typeChipButtons[nil]?.toolTip = L10n.text("Show all clip types", zh: "查看全部内容类型")
         for type in ClipboardItemType.allCases {
-            typeChipButtons[type]?.applyTitle(L10n.label(for: type, short: true), foreground: .labelColor)
+            typeChipButtons[type]?.configure(
+                title: L10n.label(for: type, short: true),
+                symbolName: Self.symbolName(for: type),
+                symbolPointSize: 11
+            )
+            typeChipButtons[type]?.toolTip = typeTooltip
         }
 
         let selectedDate = datePopup.indexOfSelectedItem
@@ -3026,6 +3421,23 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             datePopup.selectItem(at: selectedDate)
         } else {
             datePopup.selectItem(at: 0)
+        }
+        updateFilterToggleLabel()
+    }
+
+    /// Returns the monochrome SF Symbol identifier representing an optional clipboard item type chip.
+    /// - Parameter type: Content type or `nil` for `"All"`.
+    /// - Returns: SF Symbol name available on macOS 14+.
+    private static func symbolName(for type: ClipboardItemType?) -> String {
+        guard let type else { return "square.grid.2x2" }
+        switch type {
+        case .text: return "text.alignleft"
+        case .code: return "chevron.left.forwardslash.chevron.right"
+        case .link: return "link"
+        case .color: return "drop"
+        case .image: return "photo"
+        case .file: return "doc"
+        case .richText: return "doc.richtext"
         }
     }
 
@@ -3040,6 +3452,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             ("⌘P", L10n.text("Pin", zh: "固定")),
             ("⌘⇧S", L10n.text("Stack", zh: "入队")),
             ("⌘[]", L10n.text("Tab", zh: "切标签")),
+            ("⌘L", L10n.text("Filter", zh: "筛选")),
             ("Esc", L10n.text("Close", zh: "关闭")),
             ("⌘Q", L10n.text("Quit", zh: "退出"))
         ]
@@ -3244,11 +3657,10 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         outerEdgeHighlight.wantsLayer = true
         visualEffectView.addSubview(outerEdgeHighlight)
 
-        // Top bar
+        // Top bar (46pt): Left search + filter toggle, centered morphing-glass segmented tabs, right quiet count + tools
         topBarView.wantsLayer = true
         visualEffectView.addSubview(topBarView)
 
-        // Soft single-layer capsule container giving Power Search a crisp macOS-native floating pill aesthetic.
         searchPillContainer.wantsLayer = true
         searchPillContainer.layer?.cornerRadius = 14
         searchPillContainer.layer?.cornerCurve = .continuous
@@ -3258,10 +3670,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         searchField.cell = CapsuleSearchFieldCell(textCell: "")
         searchField.isEditable = true
         searchField.isSelectable = true
-        searchField.placeholderString = L10n.text(
-            "Search history… (type:code app:Safari date:today)",
-            zh: "搜索历史…（支持 type:code app:Safari date:today）"
-        )
+        searchField.placeholderString = L10n.text("Search clips…", zh: "搜索剪贴板…")
         searchField.isBezeled = false
         searchField.isBordered = false
         searchField.drawsBackground = false
@@ -3272,16 +3681,53 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         searchField.sendsWholeSearchString = false
         searchPillContainer.addSubview(searchField)
 
+        searchPillContainer.addSubview(searchKeycapView)
+
+        searchSyntaxHelpButton.isCircular = true
         searchSyntaxHelpButton.image = NSImage(
             systemSymbolName: "questionmark.circle",
             accessibilityDescription: L10n.text("Search filter syntax", zh: "搜索过滤语法速查")
-        )?.withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
-        searchSyntaxHelpButton.baseTintColor = .secondaryLabelColor
+        )?.withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+        searchSyntaxHelpButton.baseTintColor = .tertiaryLabelColor
         searchSyntaxHelpButton.hoverTintColor = .labelColor
         searchSyntaxHelpButton.toolTip = L10n.text("Search filter syntax", zh: "搜索过滤语法速查")
         searchSyntaxHelpButton.target = self
         searchSyntaxHelpButton.action = #selector(handleSearchSyntaxHelpClicked(_:))
+        searchSyntaxHelpButton.isHidden = true
         searchPillContainer.addSubview(searchSyntaxHelpButton)
+
+        filterToggleButton.cornerStyle = .capsule
+        filterToggleButton.controlHeight = 28
+        filterToggleButton.configure(
+            title: L10n.text("Filter", zh: "筛选"),
+            symbolName: "line.3.horizontal.decrease",
+            symbolPointSize: 11.5
+        )
+        filterToggleButton.toolTip = L10n.text("Toggle filters (⌘L)", zh: "展开/收起筛选栏 (⌘L)")
+        filterToggleButton.target = self
+        filterToggleButton.action = #selector(handleToggleFilterRow)
+        topBarView.addSubview(filterToggleButton)
+
+        quickClearFilterButton.isCircular = true
+        quickClearFilterButton.image = NSImage(
+            systemSymbolName: "xmark",
+            accessibilityDescription: L10n.text("Clear active filters", zh: "清除已生效筛选")
+        )?.withSymbolConfiguration(.init(pointSize: 9.5, weight: .bold))
+        quickClearFilterButton.baseTintColor = .secondaryLabelColor
+        quickClearFilterButton.hoverTintColor = .labelColor
+        quickClearFilterButton.toolTip = L10n.text("Clear active filters (Esc)", zh: "清除已生效筛选 (Esc)")
+        quickClearFilterButton.target = self
+        quickClearFilterButton.action = #selector(handleResetFilters)
+        quickClearFilterButton.isHidden = true
+        topBarView.addSubview(quickClearFilterButton)
+
+        // Centered morphing-glass segmented scope track + circular `+` button
+        tabTrackBackgroundView.wantsLayer = true
+        tabTrackBackgroundView.layer?.cornerRadius = 14
+        tabTrackBackgroundView.layer?.cornerCurve = .continuous
+        tabTrackBackgroundView.layer?.borderWidth = 0.5
+        tabTrackBackgroundView.layer?.masksToBounds = true
+        topBarView.addSubview(tabTrackBackgroundView)
 
         tabScrollView.drawsBackground = false
         tabScrollView.hasHorizontalScroller = false
@@ -3291,16 +3737,27 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         tabScrollView.borderType = .noBorder
         tabContainerView.wantsLayer = true
         tabScrollView.documentView = tabContainerView
-        topBarView.addSubview(tabScrollView)
+        tabTrackBackgroundView.addSubview(tabScrollView)
 
-        addPinboardButton.applyCenterSymbol(
-            "plus",
-            pointSize: 11.5,
-            weight: .semibold,
+        tabThumbLayer.cornerRadius = 11.5
+        tabThumbLayer.cornerCurve = .continuous
+        tabThumbLayer.borderWidth = 0.5
+        tabThumbLayer.zPosition = -1
+        tabThumbLayer.shadowColor = NSColor.black.cgColor
+        tabThumbLayer.shadowOffset = CGSize(width: 0, height: -1)
+        tabContainerView.layer?.addSublayer(tabThumbLayer)
+
+        tabHistorySeparator.wantsLayer = true
+        tabContainerView.addSubview(tabHistorySeparator)
+
+        addPinboardButton.isCircular = true
+        addPinboardButton.image = NSImage(
+            systemSymbolName: "plus",
             accessibilityDescription: L10n.text("New Pinboard", zh: "新建分类")
-        )
+        )?.withSymbolConfiguration(.init(pointSize: 11.5, weight: .semibold))
+        addPinboardButton.baseTintColor = .secondaryLabelColor
+        addPinboardButton.hoverTintColor = .labelColor
         addPinboardButton.toolTip = L10n.text("New Pinboard (or drop cards here)", zh: "新建分类（可拖入卡片）")
-        addPinboardButton.dropHighlightColor = .controlAccentColor
         addPinboardButton.onAcceptItemIDsDrop = { [weak self] ids in
             guard let self else { return false }
             self.presentPinboardPopover(for: nil, relativeTo: self.addPinboardButton, assignItemIDsAfterCreate: ids)
@@ -3308,17 +3765,16 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
         addPinboardButton.target = self
         addPinboardButton.action = #selector(handleNewPinboardClicked(_:))
+        topBarView.addSubview(addPinboardButton)
 
-        countBadgeView.wantsLayer = true
-        countBadgeView.layer?.cornerRadius = 10
-        countBadgeView.layer?.cornerCurve = .continuous
-        countBadgeView.layer?.borderWidth = 0.5
-        topBarView.addSubview(countBadgeView)
+        // Right zone: quiet tabular item count + hairline separator + toolbar actions
+        countLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        countLabel.textColor = .tertiaryLabelColor
+        countLabel.alignment = .right
+        topBarView.addSubview(countLabel)
 
-        countLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-        countLabel.textColor = .secondaryLabelColor
-        countLabel.alignment = .center
-        countBadgeView.addSubview(countLabel)
+        toolsSeparator.wantsLayer = true
+        topBarView.addSubview(toolsSeparator)
 
         configureToolbarIcon(stackButton, symbol: "rectangle.stack", tooltip: L10n.text("Toggle Paste Stack (or drop cards here)", zh: "切换粘贴队列（可拖入卡片）"), action: #selector(handleOpenStack))
         stackButton.onAcceptItemIDsDrop = { [weak self] ids in
@@ -3336,8 +3792,9 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         topDivider.wantsLayer = true
         visualEffectView.addSubview(topDivider)
 
-        // Filter row
+        // Collapsible secondary ghost filter strip (hidden at rest, toggled via Filter button or ⌘L)
         filterRowView.wantsLayer = true
+        filterRowView.isHidden = !isFilterRowExpanded
         visualEffectView.addSubview(filterRowView)
 
         typeChipScrollView.drawsBackground = false
@@ -3361,12 +3818,15 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             (.richText, L10n.label(for: .richText, short: true))
         ]
         for (idx, entry) in chipOrder.enumerated() {
-            let chip = PillButton()
+            let chip = GhostFilterButton()
             chip.tag = idx
-            chip.dotColor = entry.0.map { Theme.color(for: $0) }
-            chip.activeBackground = entry.0.map { Theme.color(for: $0) } ?? NSColor.controlAccentColor
-            chip.applyTitle(entry.1, foreground: .labelColor)
-            chip.font = .systemFont(ofSize: 11, weight: .medium)
+            chip.cornerStyle = .roundedRect(7)
+            chip.controlHeight = 24
+            chip.configure(
+                title: entry.1,
+                symbolName: Self.symbolName(for: entry.0),
+                symbolPointSize: 11
+            )
             chip.target = self
             chip.action = #selector(handleTypeChipClicked(_:))
             typeChipButtons[entry.0] = chip
@@ -3378,9 +3838,13 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
         datePopup.controlSize = .small
         datePopup.isBordered = false
-        datePopup.font = .systemFont(ofSize: 11, weight: .medium)
+        datePopup.font = .systemFont(ofSize: 11.5, weight: .medium)
+        datePopup.setLeadingSymbol("clock")
         for range in DateRangeFilter.allCases {
             datePopup.addItem(withTitle: L10n.label(for: range))
+        }
+        datePopup.onClearFilter = { [weak self] in
+            self?.clearDateFilter()
         }
         datePopup.target = self
         datePopup.action = #selector(handleDateRangeChanged)
@@ -3388,30 +3852,48 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
         appPopup.controlSize = .small
         appPopup.isBordered = false
-        appPopup.font = .systemFont(ofSize: 11, weight: .medium)
+        appPopup.font = .systemFont(ofSize: 11.5, weight: .medium)
+        appPopup.setLeadingSymbol("macwindow")
+        appPopup.displayTitleProvider = { [weak self] in
+            guard let self else { return "" }
+            if let entry = self.appPopup.selectedItem?.representedObject as? SourceAppMenuEntry {
+                return entry.appName
+            }
+            return self.appPopup.selectedItem?.title ?? L10n.text("All Apps", zh: "全部应用")
+        }
+        appPopup.onClearFilter = { [weak self] in
+            self?.clearAppFilter()
+        }
         appPopup.target = self
         appPopup.action = #selector(handleAppFilterChanged)
         filterRowView.addSubview(appPopup)
 
-        jumpToHistoryButton.title = L10n.text("Jump to History", zh: "定位到历史")
-        jumpToHistoryButton.bezelStyle = .recessed
-        jumpToHistoryButton.controlSize = .small
-        jumpToHistoryButton.font = .systemFont(ofSize: 11, weight: .medium)
-        jumpToHistoryButton.target = self
-        jumpToHistoryButton.action = #selector(handleJumpToHistory)
-        jumpToHistoryButton.isHidden = true
-        filterRowView.addSubview(jumpToHistoryButton)
-
-        resetFiltersButton.title = L10n.text("Reset Filters", zh: "重置筛选")
-        resetFiltersButton.bezelStyle = .recessed
-        resetFiltersButton.controlSize = .small
-        resetFiltersButton.font = .systemFont(ofSize: 11, weight: .medium)
+        resetFiltersButton.cornerStyle = .roundedRect(7)
+        resetFiltersButton.controlHeight = 24
+        resetFiltersButton.configure(
+            title: L10n.text("Reset", zh: "重置"),
+            symbolName: "arrow.counterclockwise",
+            symbolPointSize: 10.5
+        )
         resetFiltersButton.target = self
         resetFiltersButton.action = #selector(handleResetFilters)
         resetFiltersButton.isHidden = true
         filterRowView.addSubview(resetFiltersButton)
 
+        jumpToHistoryButton.cornerStyle = .roundedRect(7)
+        jumpToHistoryButton.controlHeight = 24
+        jumpToHistoryButton.configure(
+            title: L10n.text("Jump to History", zh: "定位到历史"),
+            symbolName: "clock.arrow.circlepath",
+            symbolPointSize: 10.5
+        )
+        jumpToHistoryButton.target = self
+        jumpToHistoryButton.action = #selector(handleJumpToHistory)
+        jumpToHistoryButton.isHidden = true
+        filterRowView.addSubview(jumpToHistoryButton)
+
         filterDivider.wantsLayer = true
+        filterDivider.isHidden = !isFilterRowExpanded
         visualEffectView.addSubview(filterDivider)
 
         // Inline Accessibility permission guidance banner
@@ -3629,15 +4111,33 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             topDivider.layer?.backgroundColor = dividerColor
             filterDivider.layer?.backgroundColor = dividerColor
             filterSeparator.layer?.backgroundColor = dividerColor
+            toolsSeparator.layer?.backgroundColor = dividerColor
+            tabHistorySeparator.layer?.backgroundColor = dividerColor
             accessibilityBannerDivider.layer?.backgroundColor = dividerColor
             accessibilityBannerView.layer?.backgroundColor = NSColor.systemOrange
                 .withAlphaComponent(isDark ? 0.16 : 0.11).cgColor
             statusDivider.layer?.backgroundColor = dividerColor
             outerEdgeBorder.layer?.backgroundColor = Theme.shelfOuterBorderColor.cgColor
             outerEdgeHighlight.layer?.backgroundColor = Theme.shelfTopHighlightColor.cgColor
-            countBadgeView.layer?.backgroundColor = Theme.pillBackgroundColor.cgColor
-            countBadgeView.layer?.borderColor = Theme.pillBorderColor.cgColor
+
+            tabTrackBackgroundView.layer?.backgroundColor = Theme.segmentedTrackBackgroundColor.cgColor
+            tabTrackBackgroundView.layer?.borderColor = Theme.segmentedTrackBorderColor.cgColor
+            tabThumbLayer.backgroundColor = Theme.segmentedThumbBackgroundColor.cgColor
+            tabThumbLayer.borderColor = Theme.segmentedThumbBorderColor.cgColor
+            tabThumbLayer.shadowOpacity = isDark ? 0.30 : 0.09
+            tabThumbLayer.shadowRadius = isDark ? 3.0 : 2.2
+            countLabel.textColor = .tertiaryLabelColor
             refreshShortcutHintText()
+        }
+        searchKeycapView.updateAppearance()
+        filterToggleButton.updateAppearance()
+        resetFiltersButton.updateAppearance()
+        jumpToHistoryButton.updateAppearance()
+        for chip in typeChipButtons.values {
+            chip.updateAppearance()
+        }
+        for tab in tabButtons {
+            tab.updateAppearanceColors()
         }
         datePopup.updateCapsuleAppearance()
         appPopup.updateCapsuleAppearance()
@@ -3648,15 +4148,24 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         updateFilterChrome()
     }
 
-    /// Updates the single-layer capsule search border cleanly without fuzzy halo bleed.
+    /// Updates the single-layer capsule search border, focus fill, and trailing hint indicators (`⌘F` vs `?` vs native `×`).
     private func updateSearchPillFocusState() {
         let focused = isSearchFieldFocused
+        let isEmpty = searchField.stringValue.isEmpty
+        let isSyntaxPopoverOpen = (activePopover?.isShown == true)
+            && (activePopover?.contentViewController is SearchSyntaxPopoverViewController)
+
+        searchKeycapView.isHidden = !isEmpty || focused || isSyntaxPopoverOpen
+        searchSyntaxHelpButton.isHidden = !isEmpty || (!focused && !isSyntaxPopoverOpen)
+
         panel.effectiveAppearance.performAsCurrentDrawingAppearance {
-            searchPillContainer.layer?.backgroundColor = Theme.searchFieldSurfaceColor.cgColor
+            searchPillContainer.layer?.backgroundColor = (
+                focused ? Theme.searchFieldFocusedSurfaceColor : Theme.searchFieldSurfaceColor
+            ).cgColor
             searchPillContainer.layer?.shadowOpacity = 0
             if focused {
                 searchPillContainer.layer?.borderWidth = 1.5
-                searchPillContainer.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.78).cgColor
+                searchPillContainer.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
             } else {
                 searchPillContainer.layer?.borderWidth = 0.5
                 searchPillContainer.layer?.borderColor = Theme.searchFieldBorderColor.cgColor
@@ -3673,12 +4182,13 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         let h = bounds.height
         guard w > 0, h > 0 else { return }
 
-        let topBarH: CGFloat = 48
-        let filterH: CGFloat = 32
-        let statusH: CGFloat = 26
+        let topBarH = Self.topBarHeight
+        let filterH = Self.filterRowHeight
+        let statusH = Self.statusBarHeight
+        let filterBlockH: CGFloat = isFilterRowExpanded ? (filterH + 1) : 0
         let bannerBlockH: CGFloat = isAccessibilityBannerVisible ? (Self.accessibilityBannerHeight + 1) : 0
-        let stripY = topBarH + 1 + filterH + 1 + bannerBlockH
-        let stripH = max(120, h - stripY - statusH)
+        let chromeAboveStrip = topBarH + 1 + filterBlockH + bannerBlockH
+        let stripH = max(120, h - chromeAboveStrip - statusH)
 
         // Subtle dual-layer specular glass edge facing the desktop interior.
         if settings.shelfEdge == .bottom {
@@ -3700,10 +4210,11 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         emptyTitleLabel.frame = NSRect(x: 0, y: 30, width: 300, height: 20)
         emptySubtitleLabel.frame = NSRect(x: 0, y: 8, width: 300, height: 18)
 
+        var cursorY = statusH + stripH
         if isAccessibilityBannerVisible {
             let bannerH = Self.accessibilityBannerHeight
-            accessibilityBannerDivider.frame = NSRect(x: 0, y: statusH + stripH, width: w, height: 0.5)
-            accessibilityBannerView.frame = NSRect(x: 0, y: statusH + stripH + 1, width: w, height: bannerH)
+            accessibilityBannerDivider.frame = NSRect(x: 0, y: cursorY, width: w, height: 0.5)
+            accessibilityBannerView.frame = NSRect(x: 0, y: cursorY + 1, width: w, height: bannerH)
 
             accessibilityBannerIcon.frame = NSRect(x: 18, y: (bannerH - 13) * 0.5, width: 13, height: 13)
             let dismissW: CGFloat = 20
@@ -3718,51 +4229,24 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             let labelX: CGFloat = 37
             let labelW = max(60, accessibilityGrantButton.frame.minX - labelX - 10)
             accessibilityBannerLabel.frame = NSRect(x: labelX, y: (bannerH - 16) * 0.5, width: labelW, height: 16)
+            cursorY += bannerH + 1
         }
 
-        let filterY = statusH + stripH + bannerBlockH
-        filterDivider.frame = NSRect(x: 0, y: filterY, width: w, height: 0.5)
-        filterRowView.frame = NSRect(x: 0, y: filterY + 1, width: w, height: filterH)
-        layoutFilterRow()
+        if isFilterRowExpanded {
+            filterDivider.isHidden = false
+            filterRowView.isHidden = false
+            filterDivider.frame = NSRect(x: 0, y: cursorY, width: w, height: 0.5)
+            filterRowView.frame = NSRect(x: 0, y: cursorY + 1, width: w, height: filterH)
+            layoutFilterRow()
+            cursorY += filterH + 1
+        } else {
+            filterDivider.isHidden = true
+            filterRowView.isHidden = true
+        }
 
-        let topDivY = filterY + 1 + filterH
-        topDivider.frame = NSRect(x: 0, y: topDivY, width: w, height: 0.5)
-        topBarView.frame = NSRect(x: 0, y: topDivY + 1, width: w, height: topBarH)
-
-        let searchW = min(348, max(216, w * 0.25))
-        let searchH: CGFloat = 28
-        searchPillContainer.frame = NSRect(x: 18, y: (topBarH - searchH) * 0.5, width: searchW, height: searchH)
-        let syntaxBtnSize: CGFloat = 20
-        let syntaxBtnTrailingPad: CGFloat = 5
-        searchSyntaxHelpButton.frame = NSRect(
-            x: searchW - syntaxBtnSize - syntaxBtnTrailingPad,
-            y: (searchH - syntaxBtnSize) * 0.5,
-            width: syntaxBtnSize,
-            height: syntaxBtnSize
-        )
-        searchField.frame = NSRect(
-            x: 0,
-            y: 0,
-            width: max(80, searchW - syntaxBtnSize - syntaxBtnTrailingPad - 2),
-            height: searchH
-        )
-
-        quitButton.frame = NSRect(x: w - 42, y: (topBarH - 28) * 0.5, width: 28, height: 28)
-        settingsButton.frame = NSRect(x: w - 74, y: (topBarH - 28) * 0.5, width: 28, height: 28)
-        stackButton.frame = NSRect(x: w - 106, y: (topBarH - 28) * 0.5, width: 28, height: 28)
-        let countTextW = max(32, countLabel.intrinsicContentSize.width + 16)
-        countBadgeView.frame = NSRect(x: w - 114 - countTextW, y: (topBarH - 21) * 0.5, width: countTextW, height: 21)
-        countLabel.frame = NSRect(x: 0, y: 3, width: countTextW, height: 15)
-
-        let tabsStartX = 18 + searchW + 14
-        let tabsEndX = countBadgeView.frame.minX - 12
-        tabScrollView.frame = NSRect(
-            x: tabsStartX,
-            y: (topBarH - 28) * 0.5,
-            width: max(80, tabsEndX - tabsStartX),
-            height: 28
-        )
-        layoutTabButtons()
+        topDivider.frame = NSRect(x: 0, y: cursorY, width: w, height: 0.5)
+        topBarView.frame = NSRect(x: 0, y: cursorY + 1, width: w, height: topBarH)
+        layoutTopBarControls()
 
         if updateStrip {
             let dims = Theme.cardDimensions(for: settings.cardSize)
@@ -3777,40 +4261,150 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         layoutToast()
     }
 
-    /// Coordinates the entire filter bar row so type chips scroll smoothly on narrow screens and
-    /// date/app popups stay strictly left of dynamically measured trailing action buttons without overlap.
+    /// Positions the 3-zone top bar: left Search + Filter toggle, centered morphing-glass segmented tabs + `+`,
+    /// and right quiet tabular count + toolbar icons, clamping cleanly without overlap on narrow screens.
+    private func layoutTopBarControls() {
+        let w = topBarView.bounds.width
+        let topBarH = topBarView.bounds.height
+        guard w > 0, topBarH > 0 else { return }
+
+        // Zone 1 (Left): Compact Search capsule + Filter toggle capsule (+ circular quick-clear when collapsed with active filters)
+        let searchW = min(258, max(178, floor(w * 0.19)))
+        let searchH: CGFloat = 28
+        let searchY = floor((topBarH - searchH) * 0.5)
+        searchPillContainer.frame = NSRect(x: 18, y: searchY, width: searchW, height: searchH)
+        searchField.frame = NSRect(x: 0, y: 0, width: searchW, height: searchH)
+
+        let keycapW: CGFloat = 26
+        let keycapH: CGFloat = 17
+        searchKeycapView.frame = NSRect(
+            x: searchW - keycapW - 6,
+            y: floor((searchH - keycapH) * 0.5),
+            width: keycapW,
+            height: keycapH
+        )
+        let syntaxBtnSize: CGFloat = 20
+        searchSyntaxHelpButton.frame = NSRect(
+            x: searchW - syntaxBtnSize - 5,
+            y: floor((searchH - syntaxBtnSize) * 0.5),
+            width: syntaxBtnSize,
+            height: syntaxBtnSize
+        )
+
+        let filterBtnW = ceil(filterToggleButton.intrinsicContentSize.width)
+        filterToggleButton.frame = NSRect(
+            x: searchPillContainer.frame.maxX + 6,
+            y: searchY,
+            width: filterBtnW,
+            height: searchH
+        )
+
+        var leftZoneMaxX = filterToggleButton.frame.maxX
+        if !quickClearFilterButton.isHidden {
+            let clearSize: CGFloat = 24
+            quickClearFilterButton.frame = NSRect(
+                x: filterToggleButton.frame.maxX + 4,
+                y: floor((topBarH - clearSize) * 0.5),
+                width: clearSize,
+                height: clearSize
+            )
+            leftZoneMaxX = quickClearFilterButton.frame.maxX
+        }
+
+        // Zone 3 (Right): Quiet tabular count + subtle hairline divider + Paste Stack / Settings / Quit icons
+        let iconSize: CGFloat = 28
+        let iconY = floor((topBarH - iconSize) * 0.5)
+        quitButton.frame = NSRect(x: w - 18 - iconSize, y: iconY, width: iconSize, height: iconSize)
+        settingsButton.frame = NSRect(x: quitButton.frame.minX - 4 - iconSize, y: iconY, width: iconSize, height: iconSize)
+        stackButton.frame = NSRect(x: settingsButton.frame.minX - 4 - iconSize, y: iconY, width: iconSize, height: iconSize)
+
+        let sepX = stackButton.frame.minX - 8
+        toolsSeparator.frame = NSRect(x: sepX, y: floor((topBarH - 14) * 0.5), width: 0.5, height: 14)
+
+        let countW = max(24, ceil(countLabel.intrinsicContentSize.width) + 4)
+        let countH = max(15, ceil(countLabel.intrinsicContentSize.height))
+        countLabel.frame = NSRect(
+            x: sepX - 8 - countW,
+            y: floor((topBarH - countH) * 0.5),
+            width: countW,
+            height: countH
+        )
+        let rightZoneMinX = countLabel.frame.minX
+
+        // Zone 2 (Center): True-centered morphing-glass segmented track + `+` button, clamped safely between left & right zones
+        let naturalTrackW = layoutTabButtonsAndMeasureTrackWidth()
+        let addBtnSize: CGFloat = 26
+        let addGap: CGFloat = 6
+        let safeMinX = leftZoneMaxX + 12
+        let safeMaxX = rightZoneMinX - 12
+        let availableCenterW = max(84, safeMaxX - safeMinX)
+
+        let desiredClusterW = naturalTrackW + addGap + addBtnSize
+        let clusterW = min(desiredClusterW, availableCenterW)
+        let trackW = max(52, clusterW - addGap - addBtnSize)
+
+        let idealX = floor((w - clusterW) * 0.5)
+        let clampedX = min(max(idealX, safeMinX), max(safeMinX, safeMaxX - clusterW))
+
+        let trackH: CGFloat = 28
+        let trackY = floor((topBarH - trackH) * 0.5)
+        tabTrackBackgroundView.frame = NSRect(x: clampedX, y: trackY, width: trackW, height: trackH)
+        tabScrollView.frame = NSRect(x: 0, y: 0, width: trackW, height: trackH)
+        tabContainerView.frame = NSRect(x: 0, y: 0, width: max(naturalTrackW, trackW), height: trackH)
+
+        let maxTabScrollX = max(0, tabContainerView.frame.width - tabScrollView.contentView.bounds.width)
+        if tabScrollView.contentView.bounds.origin.x > maxTabScrollX {
+            tabScrollView.cancelSmoothScroll()
+            tabScrollView.contentView.scroll(to: NSPoint(x: maxTabScrollX, y: 0))
+            tabScrollView.reflectScrolledClipView(tabScrollView.contentView)
+        }
+
+        addPinboardButton.frame = NSRect(
+            x: tabTrackBackgroundView.frame.maxX + addGap,
+            y: floor((topBarH - addBtnSize) * 0.5),
+            width: addBtnSize,
+            height: addBtnSize
+        )
+        updateSegmentedThumbFrame(animated: false)
+    }
+
+    /// Coordinates the collapsible ghost filter bar so type chips scroll smoothly on narrow screens,
+    /// date/app popups stay compact, Reset sits immediately beside the app filter, and Jump-to-History never collides.
     private func layoutFilterRow() {
         let w = filterRowView.bounds.width > 0 ? filterRowView.bounds.width : visualEffectView.bounds.width
         let filterH = filterRowView.bounds.height
         guard w > 0, filterH > 0 else { return }
 
-        // Stage 1: Lay out all type chips inside their horizontal scroll container to obtain exact natural width.
+        // Stage 1: Lay out all monochrome ghost type chips inside their scroll container to measure exact width.
         var chipX: CGFloat = 0
         let orderedKeys: [ClipboardItemType?] = [nil, .text, .code, .link, .color, .image, .file, .richText]
         for key in orderedKeys {
             guard let chip = typeChipButtons[key] else { continue }
             let size = chip.intrinsicContentSize
-            chip.frame = NSRect(x: chipX, y: floor((filterH - 23) * 0.5), width: size.width, height: 23)
-            chipX += size.width + 6
+            chip.frame = NSRect(x: chipX, y: floor((filterH - 24) * 0.5), width: size.width, height: 24)
+            chipX += size.width + 4
         }
         let naturalChipsWidth = max(0, chipX - 4)
 
-        // Stage 2: Measure and place visible trailing controls first so left-side controls share the remaining budget safely.
+        // Stage 2: Place optional Jump-to-History at trailing edge and compute remaining budget for chips + popups + inline Reset.
         let trailingBoundaryX = layoutFilterTrailingControls()
         let leadingX: CGFloat = 18
         let sepGapBefore: CGFloat = 8
         let sepW: CGFloat = 0.5
         let sepGapAfter: CGFloat = 8
-        let popupGap: CGFloat = 7
-        let chromeW = sepGapBefore + sepW + sepGapAfter + popupGap
+        let popupGap: CGFloat = 6
+        let resetExtraW: CGFloat = resetFiltersButton.isHidden
+            ? 0
+            : (6 + ceil(resetFiltersButton.intrinsicContentSize.width))
+        let chromeW = sepGapBefore + sepW + sepGapAfter + popupGap + resetExtraW
         let availableW = max(140, trailingBoundaryX - leadingX)
 
-        let desiredDateW = datePopup.preferredWidth(minWidth: 64, maxWidth: 138)
-        let desiredAppW = appPopup.preferredWidth(minWidth: 68, maxWidth: 176)
+        let desiredDateW = datePopup.preferredWidth(minWidth: 74, maxWidth: 146)
+        let desiredAppW = appPopup.preferredWidth(minWidth: 78, maxWidth: 184)
         let desiredPopupsW = desiredDateW + desiredAppW
 
         // Give chips full width when room permits; on narrow displays let `typeChipScrollView` absorb overflow first.
-        let minPreferredChipsW = min(naturalChipsWidth, max(140, floor(availableW * 0.45)))
+        let minPreferredChipsW = min(naturalChipsWidth, max(140, floor(availableW * 0.44)))
         let maxChipsWForPopups = max(0, availableW - chromeW - desiredPopupsW)
         let chipsW: CGFloat
         if naturalChipsWidth <= maxChipsWForPopups {
@@ -3829,43 +4423,54 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             typeChipScrollView.reflectScrolledClipView(typeChipScrollView.contentView)
         }
 
-        filterSeparator.frame = NSRect(x: leadingX + chipsW + sepGapBefore, y: 8, width: sepW, height: filterH - 16)
+        filterSeparator.frame = NSRect(x: leadingX + chipsW + sepGapBefore, y: floor((filterH - 14) * 0.5), width: sepW, height: 14)
         filterPopupsStartX = leadingX + chipsW + sepGapBefore + sepW + sepGapAfter
         filterPopupsMaxX = trailingBoundaryX
         layoutFilterPopups()
     }
 
-    /// Positions and sizes the date and source-app filter capsules tightly around their active titles
-    /// while constraining their combined width strictly within `filterPopupsStartX ..< filterPopupsMaxX`.
+    /// Positions the ghost date/app popups and places the inline Reset button immediately beside `appPopup`
+    /// so users never sweep across wide displays to clear active filters.
     private func layoutFilterPopups() {
         let filterH = filterRowView.bounds.height
         guard filterH > 0, filterPopupsStartX > 0 else { return }
 
-        let pillH: CGFloat = 23
-        let pillY = floor((filterH - pillH) * 0.5)
-        let popupGap: CGFloat = 7
+        let controlH: CGFloat = 24
+        let controlY = floor((filterH - controlH) * 0.5)
+        let popupGap: CGFloat = 6
         let rowW = filterRowView.bounds.width > 0 ? filterRowView.bounds.width : visualEffectView.bounds.width
         let maxRightX = filterPopupsMaxX > filterPopupsStartX ? filterPopupsMaxX : (rowW - 18)
-        let totalPopupBudget = max(76, maxRightX - filterPopupsStartX - popupGap)
+        let resetW: CGFloat = resetFiltersButton.isHidden ? 0 : ceil(resetFiltersButton.intrinsicContentSize.width)
+        let resetGap: CGFloat = resetFiltersButton.isHidden ? 0 : 6
+        let totalPopupBudget = max(84, maxRightX - filterPopupsStartX - popupGap - resetGap - resetW)
 
-        var dateW = datePopup.preferredWidth(minWidth: 64, maxWidth: 138)
-        var appW = appPopup.preferredWidth(minWidth: 68, maxWidth: 176)
+        var dateW = datePopup.preferredWidth(minWidth: 74, maxWidth: 146)
+        var appW = appPopup.preferredWidth(minWidth: 78, maxWidth: 184)
 
         if dateW + appW > totalPopupBudget {
             // Compress the app popup first (long app names ellipsize cleanly), then clamp date popup if still tight.
-            let minDateW = min(64, floor(totalPopupBudget * 0.45))
-            let minAppW = min(68, max(36, totalPopupBudget - minDateW))
+            let minDateW = min(74, floor(totalPopupBudget * 0.45))
+            let minAppW = min(78, max(44, totalPopupBudget - minDateW))
             appW = max(minAppW, min(appW, totalPopupBudget - dateW))
             if dateW + appW > totalPopupBudget {
                 dateW = max(minDateW, totalPopupBudget - appW)
             }
             if dateW + appW > totalPopupBudget {
-                appW = max(36, totalPopupBudget - dateW)
+                appW = max(44, totalPopupBudget - dateW)
             }
         }
 
-        datePopup.frame = NSRect(x: filterPopupsStartX, y: pillY, width: floor(dateW), height: pillH)
-        appPopup.frame = NSRect(x: datePopup.frame.maxX + popupGap, y: pillY, width: floor(appW), height: pillH)
+        datePopup.frame = NSRect(x: filterPopupsStartX, y: controlY, width: floor(dateW), height: controlH)
+        appPopup.frame = NSRect(x: datePopup.frame.maxX + popupGap, y: controlY, width: floor(appW), height: controlH)
+
+        if !resetFiltersButton.isHidden {
+            resetFiltersButton.frame = NSRect(
+                x: appPopup.frame.maxX + resetGap,
+                y: controlY,
+                width: resetW,
+                height: controlH
+            )
+        }
     }
 
     /// Lays out the bottom shortcut bar dynamically so hints never clip unnecessarily when multi-select is inactive.
@@ -3925,7 +4530,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
     // MARK: - Pinboard Tabs & Facets
 
-    /// Syncs top pinboard tabs without destroying and reallocating buttons when pinboards and locale are unchanged.
+    /// Syncs top segmented scope tabs without destroying and reallocating buttons when pinboards and locale are unchanged.
     /// - Parameter forceRebuild: Forces full button reconstruction (used on locale/appearance changes).
     private func syncPinboardTabs(forceRebuild: Bool = false) {
         let isChinese = L10n.isChinese
@@ -3934,12 +4539,14 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
            cached.isChinese == isChinese,
            cached.pinboards == pinboards,
            tabButtons.count == pinboards.count + 2 {
-            // Fast path: update active highlight state in place without mutating the view hierarchy.
+            // Fast path: update active highlight state in place and glide the glass slider thumb smoothly.
             tabButtons[0].isActive = (scope == .history)
             tabButtons[1].isActive = (scope == .pinned)
             for (index, pinboard) in pinboards.enumerated() {
                 tabButtons[index + 2].isActive = (scope == .pinboard(pinboard.id))
             }
+            updateSegmentedThumbFrame(animated: isPanelShown && !settings.instantShowNoAnimation)
+            scrollActiveTabIntoView()
             return
         }
 
@@ -3947,22 +4554,21 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         for button in tabButtons {
             button.removeFromSuperview()
         }
-        addPinboardButton.removeFromSuperview()
         tabButtons.removeAll(keepingCapacity: true)
 
-        let historyTab = PillButton()
-        historyTab.applyTitle(L10n.text("History", zh: "历史"), foreground: .labelColor)
+        let historyTab = SegmentedTabButton()
+        historyTab.configure(name: L10n.text("History", zh: "历史"))
         historyTab.isActive = (scope == .history)
         historyTab.tag = -1
         historyTab.target = self
         historyTab.action = #selector(handleTabClicked(_:))
+        historyTab.toolTip = L10n.text("All clipboard history", zh: "全部剪贴板历史")
         tabContainerView.addSubview(historyTab)
         tabButtons.append(historyTab)
 
-        let pinnedTab = PillButton()
-        pinnedTab.applyTitle(L10n.text("Pinned", zh: "已固定"), foreground: .labelColor)
+        let pinnedTab = SegmentedTabButton()
         pinnedTab.dotColor = .systemOrange
-        pinnedTab.activeBackground = .systemOrange
+        pinnedTab.configure(name: L10n.text("Pinned", zh: "已固定"))
         pinnedTab.isActive = (scope == .pinned)
         pinnedTab.tag = -2
         pinnedTab.target = self
@@ -3971,7 +4577,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         pinnedTab.dropHighlightColor = .systemOrange
         pinnedTab.onAcceptItemIDsDrop = { [weak self, weak pinnedTab] ids in
             guard let self else { return false }
-            let anchor: NSView = (pinnedTab?.visibleRect.isEmpty == false ? pinnedTab : nil) ?? self.tabScrollView
+            let anchor: NSView = (pinnedTab?.visibleRect.isEmpty == false ? pinnedTab : nil) ?? self.tabTrackBackgroundView
             return self.handleDropItemsOntoPinnedTab(ids, anchor: anchor)
         }
         pinnedTab.isDropGuideActive = isCardDragActive
@@ -3979,15 +4585,17 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         tabButtons.append(pinnedTab)
 
         for (index, pinboard) in pinboards.enumerated() {
-            let tab = PillButton()
-            let title = pinboard.itemCount > 0 ? "\(pinboard.name) \(pinboard.itemCount)" : pinboard.name
+            let tab = SegmentedTabButton()
             tab.dotColor = Theme.color(for: pinboard.color)
-            tab.activeBackground = Theme.color(for: pinboard.color)
-            tab.applyTitle(title, foreground: .labelColor)
+            tab.configure(name: pinboard.name, count: pinboard.itemCount)
             tab.isActive = (scope == .pinboard(pinboard.id))
             tab.tag = index
             tab.target = self
             tab.action = #selector(handleTabClicked(_:))
+            tab.toolTip = L10n.text(
+                "\(pinboard.name) · right-click to edit or drop cards here",
+                zh: "\(pinboard.name) · 右键管理分类或拖入卡片"
+            )
             tab.onRightClick = { [weak self, weak tab] _ in
                 guard let self, let tab else { return nil }
                 return self.makePinboardTabMenu(for: pinboard, anchor: tab)
@@ -4003,21 +4611,71 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
 
         addPinboardButton.isDropGuideActive = isCardDragActive
-        tabContainerView.addSubview(addPinboardButton)
-        layoutTabButtons()
+        layoutTopBarControls()
     }
 
-    private func layoutTabButtons() {
-        var x: CGFloat = 2
-        for button in tabButtons {
+    /// Positions segmented scope buttons and the thin `History | Collections` divider inside `tabContainerView`.
+    /// - Returns: Exact natural width of the segmented track in points.
+    @discardableResult
+    private func layoutTabButtonsAndMeasureTrackWidth() -> CGFloat {
+        var x: CGFloat = 2.5
+        for (idx, button) in tabButtons.enumerated() {
             let size = button.intrinsicContentSize
-            button.frame = NSRect(x: x, y: 2.5, width: size.width, height: 23)
-            x += size.width + 7
+            button.frame = NSRect(x: x, y: 2.5, width: ceil(size.width), height: 23)
+            x = button.frame.maxX
+            if idx == 0 && tabButtons.count > 1 {
+                // Separate rolling History from Pinned + custom pinboards with a crisp hairline divider.
+                tabHistorySeparator.isHidden = false
+                tabHistorySeparator.frame = NSRect(x: x + 4, y: 8, width: 0.5, height: 12)
+                x += 8.5
+            } else if idx < tabButtons.count - 1 {
+                x += 2
+            }
         }
-        let addSize = addPinboardButton.intrinsicContentSize
-        addPinboardButton.frame = NSRect(x: x, y: 2.5, width: addSize.width, height: 23)
-        x += addPinboardButton.frame.width + 6
-        tabContainerView.frame = NSRect(x: 0, y: 0, width: max(x, tabScrollView.bounds.width), height: 28)
+        if tabButtons.count <= 1 {
+            tabHistorySeparator.isHidden = true
+        }
+        return x + 2.5
+    }
+
+    /// Animates (or snaps) the elevated liquid-glass thumb behind the currently active segmented scope tab.
+    /// - Parameter animated: When `true`, glides over `220ms` using an ease-out spring-like cubic curve.
+    private func updateSegmentedThumbFrame(animated: Bool) {
+        guard let activeTab = tabButtons.first(where: { $0.isActive }) else {
+            tabThumbLayer.isHidden = true
+            return
+        }
+        let targetFrame = activeTab.frame
+        // Preserve any in-flight glide animation when a subsequent non-animated layout pass arrives at the same frame.
+        if !animated && !tabThumbLayer.isHidden && tabThumbLayer.frame == targetFrame {
+            return
+        }
+        tabThumbLayer.isHidden = false
+        let radius = targetFrame.height * 0.5
+        let targetPath = CGPath(
+            roundedRect: NSRect(origin: .zero, size: targetFrame.size),
+            cornerWidth: radius,
+            cornerHeight: radius,
+            transform: nil
+        )
+
+        CATransaction.begin()
+        if animated && tabThumbLayer.bounds.width > 0 {
+            CATransaction.setAnimationDuration(0.22)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0))
+        } else {
+            CATransaction.setDisableActions(true)
+        }
+        tabThumbLayer.frame = targetFrame
+        tabThumbLayer.cornerRadius = radius
+        tabThumbLayer.shadowPath = targetPath
+        CATransaction.commit()
+    }
+
+    /// Scrolls the segmented track minimally when the active tab sits outside the visible scroll viewport.
+    private func scrollActiveTabIntoView() {
+        guard let activeTab = tabButtons.first(where: { $0.isActive }) else { return }
+        tabScrollView.contentView.scrollToVisible(activeTab.frame.insetBy(dx: -8, dy: 0))
     }
 
     /// Syncs source-app popup items, skipping menu rebuilds when cached facets and locale have not changed.
@@ -4037,12 +4695,14 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
             for facet in appFacets.prefix(25) {
                 appPopup.addItem(withTitle: "\(facet.appName) (\(facet.count))")
-                appPopup.lastItem?.representedObject = facet.bundleID
+                appPopup.lastItem?.representedObject = SourceAppMenuEntry(bundleID: facet.bundleID, appName: facet.appName)
             }
         }
 
         if let selected,
-           let idx = appPopup.itemArray.firstIndex(where: { ($0.representedObject as? String) == selected }) {
+           let idx = appPopup.itemArray.firstIndex(where: {
+               ($0.representedObject as? SourceAppMenuEntry)?.bundleID == selected
+           }) {
             appPopup.selectItem(at: idx)
         } else {
             appPopup.selectItem(at: 0)
@@ -4051,7 +4711,31 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             }
         }
         appPopup.isFilterActive = (activeSourceBundleID != nil)
+        appPopup.needsDisplay = true
         layoutFilterRow()
+    }
+
+    /// Counts active structured filters in the secondary filter bar (type chips + date range + source app).
+    /// - Returns: Non-negative count surfaced as a compact counter on the top-bar Filter toggle button.
+    private func activeFilterCount() -> Int {
+        var count = activeTypes.count
+        if activeDateRange != .all { count += 1 }
+        if activeSourceBundleID != nil { count += 1 }
+        return count
+    }
+
+    /// Updates the top-bar Filter toggle caption, active highlight, and quick-clear `×` button visibility.
+    private func updateFilterToggleLabel() {
+        let count = activeFilterCount()
+        let baseTitle = L10n.text("Filter", zh: "筛选")
+        let label = count > 0 ? "\(baseTitle) \(count)" : baseTitle
+        filterToggleButton.configure(
+            title: label,
+            symbolName: "line.3.horizontal.decrease",
+            symbolPointSize: 11.5
+        )
+        filterToggleButton.isActive = isFilterRowExpanded || count > 0
+        quickClearFilterButton.isHidden = !(count > 0 && !isFilterRowExpanded)
     }
 
     private func updateFilterChrome() {
@@ -4071,16 +4755,24 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         resetFiltersButton.isHidden = !hasFilters
         jumpToHistoryButton.isHidden = !(isInContextWindowMode || scope != .history || hasFilters)
         updateJumpToHistoryButtonTitle()
-        layoutFilterRow()
+        updateFilterToggleLabel()
+        updateSearchPillFocusState()
+        layoutTopBarControls()
+        if isFilterRowExpanded {
+            layoutFilterRow()
+        }
     }
 
     /// Updates the right-side history navigation button label according to whether history context mode is active.
     private func updateJumpToHistoryButtonTitle() {
-        if isInContextWindowMode {
-            jumpToHistoryButton.title = L10n.text("Back to Latest", zh: "返回最新历史")
-        } else {
-            jumpToHistoryButton.title = L10n.text("Jump to History", zh: "定位到历史")
-        }
+        let title = isInContextWindowMode
+            ? L10n.text("Back to Latest", zh: "返回最新历史")
+            : L10n.text("Jump to History", zh: "定位到历史")
+        jumpToHistoryButton.configure(
+            title: title,
+            symbolName: "clock.arrow.circlepath",
+            symbolPointSize: 10.5
+        )
     }
 
     /// Refreshes `stackButton.toolTip` preserving both live recording state and the drag-and-drop hint.
@@ -4110,8 +4802,8 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
     }
 
-    /// Dynamically measures and right-aligns visible filter action buttons, returning the safe X boundary
-    /// to the left of the leftmost visible trailing control.
+    /// Dynamically measures and right-aligns the trailing Jump-to-History control, returning the safe X boundary
+    /// to the left of it (Reset now sits directly beside the app filter popup rather than at the far right edge).
     @discardableResult
     private func layoutFilterTrailingControls() -> CGFloat {
         let w = filterRowView.bounds.width > 0 ? filterRowView.bounds.width : visualEffectView.bounds.width
@@ -4119,27 +4811,13 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         guard w > 0, filterH > 0 else { return max(0, w - 18) }
 
         var rightX = w - 18
-        if !resetFiltersButton.isHidden {
-            let rw = measuredFilterActionButtonWidth(resetFiltersButton)
-            rightX -= rw
-            resetFiltersButton.frame = NSRect(x: rightX, y: floor((filterH - 20) * 0.5), width: rw, height: 20)
-            rightX -= 8
-        }
         if !jumpToHistoryButton.isHidden {
-            let jw = measuredFilterActionButtonWidth(jumpToHistoryButton)
+            let jw = min(156, ceil(jumpToHistoryButton.intrinsicContentSize.width))
             rightX -= jw
-            jumpToHistoryButton.frame = NSRect(x: rightX, y: floor((filterH - 20) * 0.5), width: jw, height: 20)
-            rightX -= 8
+            jumpToHistoryButton.frame = NSRect(x: rightX, y: floor((filterH - 24) * 0.5), width: jw, height: 24)
+            rightX -= 10
         }
         return rightX
-    }
-
-    /// Measures the rendered width of a recessed filter bar action button so localized labels never clip or overlap.
-    private func measuredFilterActionButtonWidth(_ button: NSButton) -> CGFloat {
-        let font = button.font ?? .systemFont(ofSize: 11, weight: .medium)
-        let textW = ceil((button.title as NSString).size(withAttributes: [.font: font]).width)
-        let intrinsicW = ceil(button.intrinsicContentSize.width)
-        return min(156, max(64, max(intrinsicW + 4, textW + 18)))
     }
 
     private func hasAnyActiveFilter() -> Bool {
@@ -4176,24 +4854,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         } else {
             countLabel.stringValue = "\(count)\(suffix)"
         }
-        let badgeW = max(32, ceil(countLabel.intrinsicContentSize.width) + 16)
-        var f = countBadgeView.frame
-        let rightEdge = f.maxX
-        f.size.width = badgeW
-        f.origin.x = rightEdge - badgeW
-        countBadgeView.frame = f
-        countLabel.frame = NSRect(x: 0, y: 3, width: badgeW, height: 15)
-
-        // Keep top tab scroll area flush to the left of the resized count badge so wide `500+` labels never collide.
-        if tabScrollView.frame.width > 0 {
-            var tabFrame = tabScrollView.frame
-            let targetWidth = max(80, countBadgeView.frame.minX - 12 - tabFrame.minX)
-            if abs(tabFrame.width - targetWidth) > 0.5 {
-                tabFrame.size.width = targetWidth
-                tabScrollView.frame = tabFrame
-                layoutTabButtons()
-            }
-        }
+        layoutTopBarControls()
     }
 
     private func updateEmptyState() {
@@ -4478,18 +5139,22 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
     }
 
-    /// Clears transient search text and filter chips after pasting so subsequent openings start clean,
-    /// while preserving the active tab or context window for quick follow-up pastes within 60 seconds.
+    /// Clears transient search text and filter chips after pasting so subsequent openings start clean
+    /// in the compact single-row header, while preserving the active tab or context window for quick follow-up pastes.
     private func resetTransientFiltersAfterPaste() {
         cancelPendingSearchDebounce()
         let hadFilters = !searchField.stringValue.isEmpty
             || !activeTypes.isEmpty
             || activeDateRange != .all
             || activeSourceBundleID != nil
+            || isFilterRowExpanded
         searchField.stringValue = ""
         activeTypes.removeAll()
         activeDateRange = .all
         activeSourceBundleID = nil
+        isFilterRowExpanded = false
+        filterRowView.isHidden = true
+        filterDivider.isHidden = true
         if hadFilters {
             updateFilterChrome()
         }
@@ -4880,6 +5545,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         selectionAnchorIndex = targetIdx
         selectedIDs = [filtered[targetIdx].id]
 
+        setFilterRowExpanded(true, animated: false)
         updateFilterChrome()
         updateCountBadge()
         updateEmptyState()
@@ -5204,12 +5870,12 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             return
         }
 
-        // Gather up to 2 single-word source app names (whitespace-free so `SearchQueryParser` parses them cleanly).
-        let singleWordApps = appFacets
+        // Gather up to 4 recent source app names; multi-word names (e.g. `ego lite`) are quoted cleanly by the popover.
+        let recentApps = appFacets
             .map(\.appName)
-            .filter { !$0.isEmpty && $0.rangeOfCharacter(from: .whitespacesAndNewlines) == nil }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .prefix(4)
-        let suggestions = Array(singleWordApps)
+        let suggestions = Array(recentApps)
 
         let popover = NSPopover()
         let vc = SearchSyntaxPopoverViewController(
@@ -5232,6 +5898,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
                 popoverWindow.makeFirstResponder(vc.view)
             }
         )
+        updateSearchPillFocusState()
     }
 
     /// Appends a clickable filter token from the syntax cheat sheet to `searchField` and refreshes live results.
@@ -5239,10 +5906,10 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         cancelPendingSearchDebounce()
         clearContextWindowMode()
         let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let existingTokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        if !existingTokens.contains(where: { $0.caseInsensitiveCompare(token) == .orderedSame }) {
+        if trimmed.range(of: token, options: .caseInsensitive) == nil {
             searchField.stringValue = trimmed.isEmpty ? token : "\(trimmed) \(token)"
         }
+        updateSearchPillFocusState()
         reloadData(preserveSelection: false)
     }
 
@@ -5256,7 +5923,88 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
     // MARK: - Control Actions
 
-    @objc private func handleTabClicked(_ sender: PillButton) {
+    /// Resolves the next active type filter set when the user clicks a type filter chip.
+    /// Plain single clicks switch directly to the clicked type (or return to All if already the sole active type);
+    /// holding Command (`⌘`) toggles multi-selection cleanly.
+    /// - Parameters:
+    ///   - clickedType: Clicked `ClipboardItemType`, or `nil` for the `"All"` chip.
+    ///   - current: Currently active set of type filters.
+    ///   - isMultiSelectModifierPressed: `true` when `⌘` is held during click.
+    /// - Returns: Updated active type filter set.
+    static func nextActiveTypes(
+        clicking clickedType: ClipboardItemType?,
+        current: Set<ClipboardItemType>,
+        isMultiSelectModifierPressed: Bool
+    ) -> Set<ClipboardItemType> {
+        guard let clickedType else { return [] }
+        var updated = current
+        if isMultiSelectModifierPressed {
+            if updated.contains(clickedType) {
+                updated.remove(clickedType)
+            } else {
+                updated.insert(clickedType)
+            }
+            return updated
+        }
+        return (updated.count == 1 && updated.contains(clickedType)) ? [] : [clickedType]
+    }
+
+    /// Toggles visibility of the collapsible secondary ghost filter strip and updates panel height cleanly.
+    /// - Parameter animated: When `true`, fades the filter row in smoothly if animations are enabled.
+    func toggleFilterRow(animated: Bool = true) {
+        setFilterRowExpanded(!isFilterRowExpanded, animated: animated)
+    }
+
+    /// Expands or collapses the secondary ghost filter strip while keeping card strip geometry rock-solid.
+    /// - Parameters:
+    ///   - expanded: Target visibility state for the filter strip.
+    ///   - animated: When `true`, fades the filter strip cleanly on expansion.
+    func setFilterRowExpanded(_ expanded: Bool, animated: Bool = true) {
+        guard isFilterRowExpanded != expanded else {
+            updateFilterToggleLabel()
+            layoutTopBarControls()
+            return
+        }
+        isFilterRowExpanded = expanded
+        filterRowView.isHidden = !expanded
+        filterDivider.isHidden = !expanded
+        updateFilterToggleLabel()
+
+        // Resize the panel cleanly while keeping bottom/top edge anchor and card strip height unchanged.
+        if isVisible, let screen = panel.screen ?? resolvedTargetScreen() ?? NSScreen.main {
+            let targetFrame = visiblePanelFrame(on: screen)
+            if panel.frame != targetFrame {
+                panel.setFrame(targetFrame, display: true)
+            }
+        } else {
+            let dims = Theme.cardDimensions(for: settings.cardSize)
+            var frame = panel.frame
+            let targetHeight = dims.panelHeight + extraChromeHeight()
+            if frame.size.height != targetHeight {
+                frame.size.height = targetHeight
+                panel.setFrame(frame, display: false)
+            }
+        }
+
+        layoutShelfContent(updateStrip: false)
+
+        if expanded && animated && !settings.instantShowNoAnimation && isVisible {
+            filterRowView.alphaValue = 0.0
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.13
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                filterRowView.animator().alphaValue = 1.0
+            }
+        } else {
+            filterRowView.alphaValue = 1.0
+        }
+    }
+
+    @objc private func handleToggleFilterRow() {
+        toggleFilterRow(animated: true)
+    }
+
+    @objc private func handleTabClicked(_ sender: SegmentedTabButton) {
         cancelPendingSearchDebounce()
         clearContextWindowMode()
         switch sender.tag {
@@ -5307,20 +6055,17 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
     }
 
-    @objc private func handleTypeChipClicked(_ sender: PillButton) {
+    @objc private func handleTypeChipClicked(_ sender: GhostFilterButton) {
         let orderedKeys: [ClipboardItemType?] = [nil, .text, .code, .link, .color, .image, .file, .richText]
         guard orderedKeys.indices.contains(sender.tag) else { return }
         cancelPendingSearchDebounce()
         clearContextWindowMode()
-        if let type = orderedKeys[sender.tag] {
-            if activeTypes.contains(type) {
-                activeTypes.remove(type)
-            } else {
-                activeTypes.insert(type)
-            }
-        } else {
-            activeTypes.removeAll()
-        }
+        let isCommandPressed = NSApp.currentEvent?.modifierFlags.contains(.command) == true
+        activeTypes = Self.nextActiveTypes(
+            clicking: orderedKeys[sender.tag],
+            current: activeTypes,
+            isMultiSelectModifierPressed: isCommandPressed
+        )
         typeChipScrollView.contentView.scrollToVisible(sender.frame.insetBy(dx: -8, dy: 0))
         reloadData(preserveSelection: false)
     }
@@ -5337,10 +6082,28 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         reloadData(preserveSelection: false)
     }
 
+    /// Clears only the date-range filter when the user clicks the trailing `×` inside the active date popup.
+    private func clearDateFilter() {
+        guard activeDateRange != .all else { return }
+        cancelPendingSearchDebounce()
+        clearContextWindowMode()
+        activeDateRange = .all
+        reloadData(preserveSelection: false)
+    }
+
     @objc private func handleAppFilterChanged() {
         cancelPendingSearchDebounce()
         clearContextWindowMode()
-        activeSourceBundleID = appPopup.selectedItem?.representedObject as? String
+        activeSourceBundleID = (appPopup.selectedItem?.representedObject as? SourceAppMenuEntry)?.bundleID
+        reloadData(preserveSelection: false)
+    }
+
+    /// Clears only the source-app filter when the user clicks the trailing `×` inside the active app popup.
+    private func clearAppFilter() {
+        guard activeSourceBundleID != nil else { return }
+        cancelPendingSearchDebounce()
+        clearContextWindowMode()
+        activeSourceBundleID = nil
         reloadData(preserveSelection: false)
     }
 
@@ -5560,6 +6323,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     public func controlTextDidChange(_ obj: Notification) {
         guard obj.object as? NSSearchField === searchField else { return }
         cancelPendingSearchDebounce()
+        updateSearchPillFocusState()
         if isInContextWindowMode {
             clearContextWindowMode()
         }
@@ -5881,6 +6645,12 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             return nil
         }
 
+        // ⌘L toggles the collapsible secondary ghost filter strip.
+        if mods == .command && chars == "l" {
+            toggleFilterRow(animated: true)
+            return nil
+        }
+
         // ⌘Y always opens Quick Look regardless of focus.
         if mods == .command && chars == "y" {
             flushPendingSearchIfNeeded()
@@ -6052,10 +6822,17 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             ?? NSScreen.screens.first
     }
 
+    /// Computes the dynamic height offset contributed by optional chrome rows (expanded filter bar + Accessibility banner).
+    /// - Returns: Extra vertical points added above the base single-row shelf height.
+    private func extraChromeHeight() -> CGFloat {
+        let filterExtra: CGFloat = isFilterRowExpanded ? (Self.filterRowHeight + 1) : 0
+        let bannerExtra: CGFloat = isAccessibilityBannerVisible ? (Self.accessibilityBannerHeight + 1) : 0
+        return filterExtra + bannerExtra
+    }
+
     private func visiblePanelFrame(on screen: NSScreen) -> NSRect {
         let dims = Theme.cardDimensions(for: settings.cardSize)
-        let extraBannerH: CGFloat = isAccessibilityBannerVisible ? (Self.accessibilityBannerHeight + 1) : 0
-        let panelHeight = dims.panelHeight + extraBannerH
+        let panelHeight = dims.panelHeight + extraChromeHeight()
         let visible = screen.visibleFrame
         let originY = settings.shelfEdge == .bottom
             ? visible.minY

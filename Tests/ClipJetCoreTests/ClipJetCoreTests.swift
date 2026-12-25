@@ -356,6 +356,17 @@ struct ClipJetCoreTests {
         #expect(pinned.pinnedOnly)
         #expect(pinned.dateRange == .last7Days)
         #expect(pinned.text == "https://example.com")
+
+        // Quoted source-app values preserve spaces inside app names (e.g. `app:"ego lite"`).
+        let quotedDouble = SearchQueryParser.parse("app:\"ego lite\" type:code alert")
+        #expect(quotedDouble.sourceAppQuery == "ego lite")
+        #expect(quotedDouble.types == [.code])
+        #expect(quotedDouble.text == "alert")
+
+        let quotedSingle = SearchQueryParser.parse("app:'Google Chrome' date:7d")
+        #expect(quotedSingle.sourceAppQuery == "Google Chrome")
+        #expect(quotedSingle.dateRange == .last7Days)
+        #expect(quotedSingle.text == "")
     }
 
     @Test func testBlobStoreDedupThumbnailAndGC() throws {

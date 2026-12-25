@@ -846,9 +846,10 @@ public enum ClipJetError: LocalizedError, Sendable {
     }
 }
 
-/// Query token parser converting shorthand filters (e.g. `type:code app:Safari`) into a `SearchQuery`.
+/// Query token parser converting shorthand filters (e.g. `type:code app:"ego lite" date:today`) into a `SearchQuery`.
 public enum SearchQueryParser {
-    /// Parses inline facet directives out of a user search string while preserving free-text terms.
+    /// Parses inline facet directives out of a user search string while preserving free-text terms
+    /// and quoted directive values containing spaces (such as `app:"ego lite"`).
     /// - Parameters:
     ///   - rawInput: Raw search bar input text.
     ///   - baseQuery: Existing facet filters selected via UI chips.
@@ -856,7 +857,7 @@ public enum SearchQueryParser {
     public static func parse(_ rawInput: String, baseQuery: SearchQuery = SearchQuery()) -> SearchQuery {
         var result = baseQuery
         var remainingTerms: [String] = []
-        let tokens = rawInput.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let tokens = tokenizeRespectingQuotes(rawInput)
 
         for token in tokens {
             guard let colonIndex = token.firstIndex(of: ":") else {
@@ -864,7 +865,8 @@ public enum SearchQueryParser {
                 continue
             }
             let key = token[..<colonIndex].lowercased()
-            let value = String(token[token.index(after: colonIndex)...])
+            let rawValue = String(token[token.index(after: colonIndex)...])
+            let value = stripEnclosingQuotes(rawValue)
             guard !value.isEmpty else {
                 remainingTerms.append(token)
                 continue
@@ -897,6 +899,51 @@ public enum SearchQueryParser {
 
         result.text = remainingTerms.joined(separator: " ")
         return result
+    }
+
+    /// Splits a raw query on whitespace while keeping quoted segments intact inside a token
+    /// (for example, `app:"ego lite"` stays a single token instead of splitting on the inner space).
+    /// - Parameter input: Raw search input string.
+    /// - Returns: Ordered array of non-empty token substrings.
+    private static func tokenizeRespectingQuotes(_ input: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        var activeQuote: Character?
+
+        for ch in input {
+            if let quote = activeQuote {
+                current.append(ch)
+                if ch == quote {
+                    activeQuote = nil
+                }
+            } else if ch == "\"" || ch == "'" {
+                activeQuote = ch
+                current.append(ch)
+            } else if ch.isWhitespace {
+                if !current.isEmpty {
+                    tokens.append(current)
+                    current.removeAll(keepingCapacity: true)
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        return tokens
+    }
+
+    /// Removes matching surrounding single or double quotes from a parsed directive value.
+    /// - Parameter value: Raw substring after the directive colon.
+    /// - Returns: Unquoted value string (trimmed of surrounding whitespace inside quotes).
+    private static func stripEnclosingQuotes(_ value: String) -> String {
+        guard value.count >= 2 else { return value }
+        if (value.hasPrefix("\"") && value.hasSuffix("\""))
+            || (value.hasPrefix("'") && value.hasSuffix("'")) {
+            return String(value.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return value
     }
 
     private static func parseType(_ raw: String) -> ClipboardItemType? {

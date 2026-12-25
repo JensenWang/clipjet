@@ -1109,4 +1109,77 @@ struct PasteStackP1Tests {
             #expect(pasteboard.string(forType: .string) == expected)
         }
     }
+
+    // MARK: - Shelf Header Redesign: Centered Segmented Nav + Collapsible Ghost Filter Bar
+
+    @Test("Shelf Header: Single-click switches type directly, Command+click multi-selects, filter bar toggles height cleanly, and segmented tabs stay centered")
+    @MainActor
+    func shelfHeaderCenteredNavAndCollapsibleFilterBar() async throws {
+        ensureAppKitInitialized()
+
+        // 1. Verify single-click switches directly while Command+click toggles multi-select.
+        let step1 = ShelfPanelController.nextActiveTypes(clicking: .code, current: [], isMultiSelectModifierPressed: false)
+        #expect(step1 == [.code])
+
+        let step2 = ShelfPanelController.nextActiveTypes(clicking: .image, current: step1, isMultiSelectModifierPressed: false)
+        #expect(step2 == [.image])
+
+        // Re-clicking the sole active type returns to All (empty set).
+        let step3 = ShelfPanelController.nextActiveTypes(clicking: .image, current: step2, isMultiSelectModifierPressed: false)
+        #expect(step3.isEmpty)
+
+        // Command+click adds/removes types independently.
+        let multiAdd = ShelfPanelController.nextActiveTypes(clicking: .link, current: [.code], isMultiSelectModifierPressed: true)
+        #expect(multiAdd == [.code, .link])
+
+        let multiRemove = ShelfPanelController.nextActiveTypes(clicking: .code, current: multiAdd, isMultiSelectModifierPressed: true)
+        #expect(multiRemove == [.link])
+
+        // Clicking "All" (`nil`) always clears active types regardless of modifier key.
+        let cleared = ShelfPanelController.nextActiveTypes(clicking: nil, current: [.code, .link], isMultiSelectModifierPressed: true)
+        #expect(cleared.isEmpty)
+
+        // 2. Verify collapsed default height, 33pt expansion delta, and horizontal centering of the segmented track.
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try makeStore(in: dir)
+        store.updateSettings {
+            $0.instantShowNoAnimation = true
+            $0.directPasteEnabled = false
+            $0.cardSize = .normal
+        }
+        _ = try store.createPinboard(name: "mofei", color: .red)
+        _ = try store.createPinboard(name: "斗鱼", color: .orange)
+        _ = try store.capture(CapturedPayload(plainText: "sample", sourceAppName: "ego lite"), appendToStackIfEnabled: false)
+
+        let watcher = PasteboardWatcher { store.settings() }
+        let pasteService = PasteService(watcher: watcher, pasteboard: NSPasteboard.withUniqueName())
+        let thumbCache = ImageThumbCache(blobStore: store.blobStore, countLimit: 16)
+        let shelf = ShelfPanelController(store: store, pasteService: pasteService, watcher: watcher, thumbCache: thumbCache)
+
+        #expect(shelf.isFilterRowExpandedValue == false)
+        shelf.show()
+        defer { shelf.hide(immediate: true) }
+
+        let collapsedHeight = shelf.panelFrame.height
+        #expect(collapsedHeight == Theme.cardDimensions(for: .normal).panelHeight)
+
+        // Expand filter bar and confirm exact +33pt growth (32pt row + 1pt divider).
+        shelf.toggleFilterRow(animated: false)
+        #expect(shelf.isFilterRowExpandedValue == true)
+        #expect(shelf.panelFrame.height == collapsedHeight + 33)
+
+        // Collapse filter bar and confirm exact return to collapsed height.
+        shelf.toggleFilterRow(animated: false)
+        #expect(shelf.isFilterRowExpandedValue == false)
+        #expect(shelf.panelFrame.height == collapsedHeight)
+
+        // On standard desktop screens (>= 1000pt), the segmented track cluster sits centered within ±40pt of topBar midpoint.
+        let topBarW = shelf.topBarWidthForTesting
+        let trackFrame = shelf.tabTrackFrameInTopBar
+        if topBarW >= 1000 {
+            let clusterMidX = trackFrame.minX + (trackFrame.width + 32) * 0.5
+            #expect(abs(clusterMidX - topBarW * 0.5) <= 40)
+        }
+    }
 }
