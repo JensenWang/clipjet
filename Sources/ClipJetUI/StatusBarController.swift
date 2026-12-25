@@ -90,7 +90,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             externalAppTracker: externalAppTracker,
             flushPasteboardPoll: { [weak watcherInstance] in
                 watcherInstance?.pollNow()
-            }
+            },
+            thumbCache: thumbCache
         )
         self.quickLookController = QuickLookController(store: store, watcher: watcher)
 
@@ -226,6 +227,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         hotkeyManager.onTrigger = nil
         stackController.onStackStateChanged = nil
         stackController.onHUDNotification = nil
+        stackController.onActionHUDNotification = nil
         stackController.onRequestQuickLook = nil
         stackController.onRequestCloseQuickLook = nil
         stackController.onWillPaste = nil
@@ -470,6 +472,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         }
         stackController.onHUDNotification = { [weak self] message, style in
             self?.toastController.show(message: message, style: style)
+        }
+        stackController.onActionHUDNotification = { [weak self] message, style, actionTitle, duration, onAction in
+            self?.toastController.show(
+                message: message,
+                style: style,
+                actionTitle: actionTitle,
+                duration: duration,
+                onAction: onAction
+            )
         }
         stackController.onAccessibilityRequired = { [weak self] in
             self?.handleAccessibilityRequiredForPaste()

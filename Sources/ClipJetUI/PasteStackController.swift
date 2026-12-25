@@ -11,6 +11,34 @@ enum StackKeyAction: Equatable, Sendable {
     case escape
 }
 
+/// Supported delimiter options when merging multiple entries via Paste All / Copy All.
+enum PasteAllSeparator: String, CaseIterable, Sendable {
+    case newline
+    case tab
+    case space
+    case comma
+
+    /// Actual separator string passed into `PasteService.pasteCombined(..., separator:)`.
+    var value: String {
+        switch self {
+        case .newline: return "\n"
+        case .tab: return "\t"
+        case .space: return " "
+        case .comma: return ", "
+        }
+    }
+
+    /// Localized label shown in the dropdown menu, tooltips, and confirmation toast.
+    var localizedTitle: String {
+        switch self {
+        case .newline: return L10n.text("Newline (\\n)", zh: "换行 (\\n)")
+        case .tab: return L10n.text("Tab (\\t)", zh: "制表符 (Tab)")
+        case .space: return L10n.text("Space", zh: "空格")
+        case .comma: return L10n.text("Comma (, )", zh: "逗号 (, )")
+        }
+    }
+}
+
 /// Partition of Paste Stack entries evaluated for a combined Paste All operation.
 struct PasteAllPlan {
     /// Entries whose payloads can be merged into combined plain text, in execution order.
@@ -30,16 +58,19 @@ enum StackWarningBannerMode: Equatable {
 
 /// Floating always-on-top panel managing the ordered Paste Stack queue.
 /// Supports recording mode, FIFO/LIFO top-down execution order, conditional key focus,
-/// drag-and-drop reordering and Shelf drops, serialized single-item pasting, and safe mixed-media Paste All.
+/// miniature content-aware cards, drag-and-drop reordering and Shelf drops, serialized single-item
+/// pasting, configurable Paste All separators, and non-modal clear with 5-second undo.
 @MainActor
 public final class PasteStackController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     /// Unified transient HUD notification channel routed to the global non-activating `FloatingToastController`.
     public var onHUDNotification: ((_ message: String, _ style: FloatingToastStyle) -> Void)?
+    /// Interactive HUD notification channel supporting an action button and custom duration (e.g. 5s Undo Clear).
+    public var onActionHUDNotification: ((_ message: String, _ style: FloatingToastStyle, _ actionTitle: String?, _ duration: TimeInterval?, _ onAction: (() -> Void)?) -> Void)?
     /// Invoked when direct paste falls back to clipboard-only due to missing Accessibility permission.
     public var onAccessibilityRequired: (() -> Void)?
     /// Invoked whenever queue depth, recording state, or capture pause changes so menu bar and Shelf stay in sync.
     public var onStackStateChanged: ((_ count: Int, _ isRecording: Bool) -> Void)?
-    /// Invoked when the user presses Space on a queued entry to inspect it in Quick Look.
+    /// Invoked when the user presses Space or clicks Quick Look on a queued entry to inspect it.
     public var onRequestQuickLook: ((ClipboardItem) -> Void)?
     /// Invoked when the Paste Stack hides or closes and any preview opened from it should close.
     public var onRequestCloseQuickLook: (() -> Void)?
@@ -68,23 +99,56 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
 
     /// Post-paste settle delay (in milliseconds) before draining the next serialized `⌘⌥V` paste.
     var postPasteSettleDelayMs: Int = 60
+    /// Auto-expiration duration (in seconds) for the in-memory Clear Undo snapshot.
+    var undoWindowDuration: TimeInterval = 5.0
     /// Optional system-boundary override for `resolveTargetApp(explicit:)` used by headless tests.
     var targetAppResolverOverride: ((NSRunningApplication?) -> NSRunningApplication?)?
     /// Total number of full table reloads performed (exposed for reload-fingerprint tests).
     private(set) var tableReloadCount: Int = 0
     /// Current priority-resolved persistent warning banner mode (`capturePaused` > `accessibilityRequired` > `hidden`).
     private(set) var activeWarningBannerMode: StackWarningBannerMode = .hidden
+    /// Currently active separator used for `Paste All` / `Copy All` combined pasting.
+    private(set) var pasteAllSeparator: PasteAllSeparator = .newline
+    /// Whether a valid Clear Undo snapshot is currently awaiting user undo or expiration.
+    var hasActiveClearUndo: Bool { clearUndoSnapshot != nil }
     /// Active visual emphasis state rendered on the header recording indicator pill.
     var recordingVisualState: RecordingIndicatorPillView.VisualState { recordingPillView.visualState }
     /// Localized tooltip currently configured on the Plain Text checkbox.
     var plainTextToolTip: String? { plainCheckbox.toolTip }
     /// Single persistent warning banner view (exposed internally for 320pt/500pt Auto Layout wrapping tests).
     var warningBannerView: StackBannerView { warningBanner }
+    /// Compact order toggle pill button (exposed internally for unit tests).
+    var orderToggleButtonForTesting: OrderTogglePillButton { orderToggleButton }
+    /// Actionable empty-state view (exposed internally for hit-test passthrough tests).
+    var emptyStateViewForTesting: PassthroughStackView { emptyStateView }
+    /// Primary footer CTA button (exposed internally for direct-paste vs copy-only caption tests).
+    var pasteNextButtonForTesting: StackPrimaryCTAButton { pasteNextButton }
+    /// Secondary Paste All split button (exposed internally for caption and separator tests).
+    var pasteAllSplitViewForTesting: StackPasteAllSplitView { pasteAllSplitView }
+    /// Inline copy-only indicator shown beside the header count when `directPasteEnabled == false`.
+    var isCopyOnlyBadgeVisible: Bool { !copyOnlyLabel.isHidden }
+    /// Exposed header close button for vertical-alignment verification in tests.
+    var closeButtonForTesting: NSButton { closeDotButton }
+    /// Exposed 40pt header bar container for layout geometry tests.
+    var headerContainerForTesting: NSView { headerContainer }
+    /// Exposed 40pt footer bar container for 320pt width-fit tests.
+    var footerContainerForTesting: NSView { footerContainer }
+    /// Exposed recording ghost pill view for accessibility action tests.
+    var recordingPillViewForTesting: RecordingIndicatorPillView { recordingPillView }
+    /// Exposed queue table view for `.plain` style verification tests.
+    var tableViewForTesting: NSTableView { tableView }
 
     private static let rowPasteboardType = NSPasteboard.PasteboardType.string
     private static let cellIdentifier = NSUserInterfaceItemIdentifier("PasteStackEntryCell")
 
-    /// Per-row visual fingerprint detecting edits (text, title, type, timestamp) even when entry IDs are unchanged.
+    /// In-memory snapshot storing exact execution-order item IDs immediately before a non-modal clear.
+    private struct ClearUndoSnapshot: Equatable {
+        let generation: UInt64
+        let itemIDs: [Int64]
+        let count: Int
+    }
+
+    /// Per-row visual fingerprint detecting edits (text, title, type, thumbnail, color, files, timestamp).
     private struct EntryRenderFingerprint: Equatable {
         let entryID: Int64
         let itemID: Int64
@@ -92,6 +156,10 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         let preview: String?
         let type: ClipboardItemType?
         let lastCopiedAt: Date?
+        let sourceAppName: String?
+        let thumbnailHash: String?
+        let colorHex: String?
+        let filePaths: [String]?
 
         init(entry: PasteStackEntry) {
             self.entryID = entry.id
@@ -100,6 +168,10 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
             self.preview = entry.item?.preview
             self.type = entry.item?.type
             self.lastCopiedAt = entry.item?.lastCopiedAt
+            self.sourceAppName = entry.item?.sourceAppName
+            self.thumbnailHash = entry.item?.thumbnailHash
+            self.colorHex = entry.item?.colorHex
+            self.filePaths = entry.item?.filePaths
         }
     }
 
@@ -129,21 +201,32 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
     private let store: ClipJetStore
     private let pasteService: PasteService
     private let externalAppTracker: ExternalAppTracker
+    private let thumbCache: ImageThumbCache?
     private let frameAutosaveName: String?
     private let panel: StackFloatingPanel
+    private let backgroundView = StackPanelBackgroundView()
 
+    private let headerContainer = NSView()
+    private let headerRow = NSStackView()
+    private let closeDotButton = StackCloseDotButton()
     private let titleLabel = NSTextField(labelWithString: "")
     private let countBadgeLabel = NSTextField(labelWithString: "0")
+    private let copyOnlyLabel = NSTextField(labelWithString: "")
     private let recordingPillView = RecordingIndicatorPillView()
-    private let orderSegmented = NSSegmentedControl(labels: ["FIFO", "LIFO"], trackingMode: .selectOne, target: nil, action: nil)
+    private let orderToggleButton = OrderTogglePillButton()
     private let warningBanner = StackBannerView(frame: .zero)
     private let tableContainerView = NSView()
+    private let externalDropBox = DashedRoundedBoxView()
+    private let externalDropBadge = NSView()
+    private let externalDropLabel = NSTextField(labelWithString: "")
     private let tableView = StackTableView()
     private let emptyStateView = PassthroughStackView()
-    private let plainCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let pasteNextButton = NSButton(title: "", target: nil, action: nil)
-    private let pasteAllButton = NSButton(title: "", target: nil, action: nil)
-    private let clearButton = NSButton(title: "", target: nil, action: nil)
+    private let plainCheckbox = StackPlainToggleButton()
+    private let clearButton = StackClearButton()
+    private let pasteNextButton = StackPrimaryCTAButton()
+    private let footerDividerLine = NSView()
+    private let pasteAllSplitView = StackPasteAllSplitView()
+    private let footerContainer = NSView()
 
     private var entries: [PasteStackEntry] = []
     private var currentSettings: AppSettings
@@ -152,8 +235,12 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
     private var lastNotifiedStackState: (count: Int, isRecording: Bool, isPaused: Bool)?
     private var hasAccessibilityPasteFailure = false
     private var isExternalDropHighlighted = false
+    private var proposedExternalInsertRow: Int?
     private var pendingPasteQueue: [PendingPasteRequest] = []
     private var isPasteOperationInFlight = false
+    private var clearUndoSnapshot: ClearUndoSnapshot?
+    private var clearUndoWorkItem: DispatchWorkItem?
+    private var clearUndoGeneration: UInt64 = 0
 
     /// Creates the floating Paste Stack panel controller.
     /// - Parameters:
@@ -162,24 +249,27 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
     ///   - externalAppTracker: Shared tracker resolving the last active external application for pasting.
     ///   - flushPasteboardPoll: Optional synchronous pasteboard poll callback invoked before stopping recording or pasting while recording.
     ///   - frameAutosaveName: `NSWindow` autosave identifier for persisting panel frame across launches; pass `nil` in tests.
+    ///   - thumbCache: Optional shared `ImageThumbCache` used to render `.image` thumbnails in queue rows.
     public init(
         store: ClipJetStore,
         pasteService: PasteService,
         externalAppTracker: ExternalAppTracker? = nil,
         flushPasteboardPoll: (() -> Void)? = nil,
-        frameAutosaveName: String? = "ClipJetPasteStackPanel"
+        frameAutosaveName: String? = "ClipJetPasteStackPanel",
+        thumbCache: ImageThumbCache? = nil
     ) {
         self.store = store
         self.pasteService = pasteService
         self.externalAppTracker = externalAppTracker ?? ExternalAppTracker()
         self.flushPasteboardPoll = flushPasteboardPoll
         self.frameAutosaveName = frameAutosaveName
+        self.thumbCache = thumbCache
         let initialSettings = store.settings()
         self.currentSettings = initialSettings
         self.lastObservedAlwaysPlainText = initialSettings.alwaysPastePlainText
         self.panel = StackFloatingPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 356, height: 420),
-            styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel, .fullSizeContentView],
+            contentRect: NSRect(x: 0, y: 0, width: 360, height: 448),
+            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
@@ -301,6 +391,7 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         panel.hasBeenPositioned = true
 
         panel.orderFrontRegardless()
+        backgroundView.layoutSubtreeIfNeeded()
         lastRenderedSignature = nil
         reloadData()
         refreshWarningBanner(accessibilityPasteFailure: false)
@@ -325,6 +416,7 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
 
     private func clearTransientStateOnDismiss() {
         savePanelFrameIfConfigured()
+        setExternalDropHighlighted(false, insertRow: nil)
         onRequestCloseQuickLook?()
         tableView.deselectAll(nil)
         panel.makeFirstResponder(nil)
@@ -374,12 +466,16 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
 
     /// Synchronizes queue state after external store mutations and emits `onStackStateChanged` even while hidden.
     public func notifyExternalStoreChange() {
+        let latestCount = store.stackEntries().count
+        if latestCount > 0 {
+            invalidateClearUndo()
+        }
         if panel.isVisible {
             reloadData()
         } else {
             currentSettings = store.settings()
             syncPlainCheckboxFromGlobalSettingIfChanged(currentSettings.alwaysPastePlainText)
-            emitStackStateIfNeeded()
+            emitStackStateIfNeeded(count: latestCount)
         }
     }
 
@@ -387,38 +483,40 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
     public func reloadData() {
         currentSettings = store.settings()
         syncPlainCheckboxFromGlobalSettingIfChanged(currentSettings.alwaysPastePlainText)
+        let latest = store.stackEntries()
+        if !latest.isEmpty {
+            invalidateClearUndo()
+        }
         guard panel.isVisible else {
-            emitStackStateIfNeeded()
+            emitStackStateIfNeeded(count: latest.count)
             return
         }
 
+        let previousEntries = entries
         let previousSelectedEntryID = entries.indices.contains(tableView.selectedRow) ? entries[tableView.selectedRow].id : nil
-        let latest = store.stackEntries()
         entries = latest
         syncHeaderControls()
+        syncFooterControls()
         refreshWarningBanner()
 
         let signature = RenderSignature.make(entries: latest, lifo: currentSettings.stackLIFO)
         if signature != lastRenderedSignature {
+            let canAnimateSingleRemoval = !currentSettings.instantShowNoAnimation
+                && animateSingleRowRemovalIfEligible(previous: previousEntries, latest: latest, previousSelectedID: previousSelectedEntryID)
             lastRenderedSignature = signature
-            tableReloadCount += 1
-            tableView.reloadData()
-            if let previousSelectedEntryID,
-               let restoredRow = entries.firstIndex(where: { $0.id == previousSelectedEntryID }) {
-                tableView.selectRowIndexes(IndexSet(integer: restoredRow), byExtendingSelection: false)
+            if !canAnimateSingleRemoval {
+                tableReloadCount += 1
+                tableView.reloadData()
+                if let previousSelectedEntryID,
+                   let restoredRow = entries.firstIndex(where: { $0.id == previousSelectedEntryID }) {
+                    tableView.selectRowIndexes(IndexSet(integer: restoredRow), byExtendingSelection: false)
+                }
             }
         }
 
-        let isEmpty = entries.isEmpty
-        let hasMergeable = entries.contains { $0.item?.type != .image }
-        emptyStateView.isHidden = !isEmpty
-        pasteNextButton.isEnabled = !isEmpty
-        pasteAllButton.isEnabled = !isEmpty && hasMergeable
-        pasteAllButton.toolTip = (!isEmpty && !hasMergeable)
-            ? L10n.text("Paste All merges text and file paths only (images cannot be combined)", zh: "全部粘贴仅合并文本与文件路径（纯图片无法合并）")
-            : L10n.text("Combine and paste all text/file items in stack order", zh: "按当前队列顺序合并粘贴全部文本与文件条目")
-        clearButton.isEnabled = !isEmpty
-        countBadgeLabel.stringValue = "\(entries.count)"
+        updateCountBadgeAppearance()
+        emptyStateView.applyLocalization(isRecording: currentSettings.stackCaptureEnabled)
+        emptyStateView.isHidden = !entries.isEmpty
         emitStackStateIfNeeded(count: entries.count)
     }
 
@@ -428,8 +526,10 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         currentSettings = settings
         syncPlainCheckboxFromGlobalSettingIfChanged(settings.alwaysPastePlainText)
         Theme.applyAppearance(settings.appearanceMode, to: panel)
+        backgroundView.updateAppearance()
         applyLocalization()
         syncHeaderControls()
+        syncFooterControls()
         refreshWarningBanner()
         lastRenderedSignature = nil
         if panel.isVisible {
@@ -439,7 +539,7 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         }
     }
 
-    /// Toggles automatic Paste Stack recording mode cleanly across both the panel switch and menu bar controls.
+    /// Toggles automatic Paste Stack recording mode cleanly across both the panel pill and menu bar controls.
     /// Flushes any unpolled clipboard change synchronously before transitioning ON -> OFF so recent `⌘C` items are never dropped.
     /// - Parameter enabled: Desired recording state (`true` to start recording, `false` to stop).
     public func setRecordingEnabled(_ enabled: Bool) {
@@ -469,12 +569,149 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         emitStackStateIfNeeded(count: panel.isVisible ? entries.count : nil)
     }
 
+    /// Updates the delimiter used when `Paste All` / `Copy All` merges multiple queue entries.
+    /// - Parameter separator: Selected join delimiter.
+    func setPasteAllSeparator(_ separator: PasteAllSeparator) {
+        pasteAllSeparator = separator
+        syncFooterControls()
+        let verb = currentSettings.directPasteEnabled
+            ? L10n.text("Paste All", zh: "全部粘贴")
+            : L10n.text("Copy All", zh: "全部复制")
+        onHUDNotification?(
+            L10n.text("\(verb) separator: \(separator.localizedTitle)", zh: "\(verb)分隔符已切换为：\(separator.localizedTitle)"),
+            .info
+        )
+    }
+
+    /// Clears the entire queue immediately without presenting a modal `NSAlert`, snapshots the
+    /// execution-order `[itemID]` list in memory, and posts a 5-second Undo HUD toast.
+    func clearStackWithUndo() {
+        let currentEntries = store.stackEntries()
+        guard !currentEntries.isEmpty else { return }
+
+        let snapshotIDs = currentEntries.map(\.itemID)
+        let snapshotCount = snapshotIDs.count
+
+        do {
+            try store.clearStack()
+        } catch {
+            onHUDNotification?(L10n.text("Failed to clear stack: \(error.localizedDescription)", zh: "清空队列失败：\(error.localizedDescription)"), .warning)
+            return
+        }
+
+        // Start a fresh undo generation only after the clear succeeds so earlier snapshots never leak.
+        clearUndoWorkItem?.cancel()
+        clearUndoGeneration &+= 1
+        let expectedGen = clearUndoGeneration
+        clearUndoSnapshot = ClearUndoSnapshot(generation: expectedGen, itemIDs: snapshotIDs, count: snapshotCount)
+
+        let expireWork = DispatchWorkItem { [weak self] in
+            guard let self, self.clearUndoGeneration == expectedGen else { return }
+            self.clearUndoSnapshot = nil
+            self.clearUndoWorkItem = nil
+        }
+        clearUndoWorkItem = expireWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, undoWindowDuration), execute: expireWork)
+
+        lastRenderedSignature = nil
+        reloadData()
+
+        let message = L10n.text(
+            "Cleared \(snapshotCount) \(snapshotCount == 1 ? "item" : "items")",
+            zh: "已清空 \(snapshotCount) 项"
+        )
+        let undoLabel = L10n.text("Undo", zh: "撤销")
+        if let onActionHUDNotification {
+            onActionHUDNotification(message, .info, undoLabel, undoWindowDuration) { [weak self] in
+                self?.undoClearStack()
+            }
+        } else {
+            onHUDNotification?(message, .info)
+        }
+    }
+
+    /// Restores the queue from the active in-memory Clear Undo snapshot in exact original execution order.
+    /// Does nothing when expired, already undone, or invalidated by subsequent queue mutations.
+    func undoClearStack() {
+        guard let snapshot = clearUndoSnapshot else { return }
+        invalidateClearUndo()
+
+        // Never overwrite items queued after the clear occurred.
+        guard store.stackEntries().isEmpty else {
+            onHUDNotification?(L10n.text("Cannot undo: Paste Stack was already modified", zh: "队列已有新变更，无法撤销清空"), .warning)
+            return
+        }
+
+        var restoredEntryIDs: [Int64] = []
+        restoredEntryIDs.reserveCapacity(snapshot.itemIDs.count)
+        do {
+            for itemID in snapshot.itemIDs {
+                // Skip items deleted permanently from history during the 5-second undo window.
+                guard store.item(id: itemID) != nil else { continue }
+                restoredEntryIDs.append(try store.pushToStack(itemID: itemID).id)
+            }
+            if !restoredEntryIDs.isEmpty {
+                // `reorderStack` accepts execution order (Row 0 = next) and reverses internally in LIFO mode.
+                try store.reorderStack(orderedEntryIDs: restoredEntryIDs)
+            }
+        } catch {
+            onHUDNotification?(L10n.text("Failed to restore stack: \(error.localizedDescription)", zh: "恢复队列失败：\(error.localizedDescription)"), .warning)
+            return
+        }
+
+        lastRenderedSignature = nil
+        reloadData()
+        if restoredEntryIDs.isEmpty {
+            onHUDNotification?(L10n.text("Original items were deleted and could not be restored", zh: "原条目已被删除，无法恢复"), .warning)
+        } else if restoredEntryIDs.count < snapshot.count {
+            onHUDNotification?(
+                L10n.text("Restored \(restoredEntryIDs.count) of \(snapshot.count) items", zh: "已恢复 \(restoredEntryIDs.count)/\(snapshot.count) 项（部分原条目已删除）"),
+                .info
+            )
+        } else {
+            onHUDNotification?(L10n.text("Restored Paste Stack order", zh: "已恢复原粘贴队列顺序"), .info)
+        }
+    }
+
+    /// Moves an existing queued entry directly to Row 0 (next to paste) in either FIFO or LIFO mode.
+    /// - Parameter entryID: Unique `paste_stack.id` identifier to promote.
+    /// - Returns: `true` if the entry was found and promoted to the top.
+    @discardableResult
+    func moveEntryToTop(entryID: Int64) -> Bool {
+        let ordered = store.stackEntries()
+        guard let idx = ordered.firstIndex(where: { $0.id == entryID }), idx > 0 else { return false }
+        var reordered = ordered.map(\.id)
+        let movedID = reordered.remove(at: idx)
+        reordered.insert(movedID, at: 0)
+        invalidateClearUndo()
+        do {
+            try store.reorderStack(orderedEntryIDs: reordered)
+        } catch {
+            onHUDNotification?(L10n.text("Stack update failed: \(error.localizedDescription)", zh: "队列更新失败：\(error.localizedDescription)"), .warning)
+            return false
+        }
+        lastRenderedSignature = nil
+        reloadData()
+        if panel.isVisible {
+            selectRow(0, makeKey: false)
+        }
+        onHUDNotification?(L10n.text("Moved to top as next item", zh: "已移至队首（下一次优先粘贴）"), .info)
+        return true
+    }
+
+    /// Returns the rendered cell view at `row` for automated layout/content-type tests.
+    /// - Parameter row: Zero-based row index inside the currently loaded table.
+    /// - Returns: Configured `StackEntryCellView`, or `nil` when out of bounds.
+    func renderedCellView(at row: Int) -> StackEntryCellView? {
+        guard entries.indices.contains(row) else { return nil }
+        return tableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? StackEntryCellView
+    }
+
     /// Returns the rendered snippet text for `row` by querying the table's cell view (used by live-edit tests).
     /// - Parameter row: Zero-based row index inside the currently loaded table.
     /// - Returns: Primary rendered snippet string, or `nil` when out of bounds.
     func renderedRowSnippet(at row: Int) -> String? {
-        guard entries.indices.contains(row) else { return nil }
-        return (tableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? StackEntryCellView)?.snippetText
+        renderedCellView(at: row)?.snippetText
     }
 
     // MARK: - Keyboard Handling
@@ -554,7 +791,8 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         enqueuePaste(.pasteNext(plainText: plainText, targetApp: targetApp))
     }
 
-    /// Combines all mergeable entries in execution order, pastes them, and removes only the merged entries.
+    /// Combines all mergeable entries in execution order using the selected separator, pastes them,
+    /// and removes only the merged entries.
     /// - Parameter targetApp: Optional explicit target application for pasting.
     public func pasteAll(targetApp: NSRunningApplication? = nil) {
         enqueuePaste(.pasteAll(targetApp: targetApp))
@@ -651,14 +889,11 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         }
     }
 
-    /// Appends a paste request to the serial execution queue and starts draining immediately if idle.
-    /// - Parameter request: Paste operation to execute once any in-flight operation settles.
     private func enqueuePaste(_ request: PendingPasteRequest) {
         pendingPasteQueue.append(request)
         drainNextPasteIfIdle()
     }
 
-    /// Runs the next queued paste request strictly one-at-a-time after syncing settings and flushing any unpolled copy.
     private func drainNextPasteIfIdle() {
         guard !isPasteOperationInFlight, !pendingPasteQueue.isEmpty else { return }
         isPasteOperationInFlight = true
@@ -718,10 +953,6 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         }
     }
 
-    /// Completes the active paste operation, optionally dropping queued `pasteNext` bursts and applying settle delay.
-    /// - Parameters:
-    ///   - shouldSettle: When `true`, waits `postPasteSettleDelayMs` so the target app reads the pasteboard before the next write.
-    ///   - cancelPendingBurst: When `true`, discards remaining queued `pasteNext` requests from rapid `⌘⌥V` bursts.
     private func finishCurrentPaste(shouldSettle: Bool, cancelPendingBurst: Bool) {
         if cancelPendingBurst {
             pendingPasteQueue.removeAll(where: \.cancelsPendingOnIncomplete)
@@ -740,8 +971,6 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         }
     }
 
-    /// Validates a payload, writes it to the pasteboard, removes the entry strictly after clipboard write succeeds,
-    /// and dispatches synthetic `⌘V` while keeping the entry intact on any validation or write failure.
     private func performSinglePaste(
         entryID: Int64,
         payload: MaterializedPayload,
@@ -769,6 +998,7 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
             forceReactivateTarget: hadKeyFocus,
             onClipboardWritten: { [weak self] in
                 guard let self else { return }
+                self.invalidateClearUndo()
                 committedPop = (try? self.store.removeStackEntry(entryID: entryID)) ?? false
                 self.refreshAfterQueueMutation()
             },
@@ -789,7 +1019,6 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         )
     }
 
-    /// Combines all mergeable entries in active execution order, pastes them, and removes only the merged entries.
     private func performPasteAll(targetApp: NSRunningApplication?) {
         let orderedEntries = store.stackEntries()
         guard !orderedEntries.isEmpty else {
@@ -819,10 +1048,11 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         let mergedCount = mergeableEntryIDs.count
         let skippedCount = plan.skippedEntries.count
         let skippedAreImages = !plan.skippedEntries.isEmpty && plan.skippedEntries.allSatisfy { $0.item?.type == .image }
+        let activeSeparator = pasteAllSeparator
 
         pasteService.pasteCombined(
             plan.mergeablePayloads,
-            separator: "\n",
+            separator: activeSeparator.value,
             directPaste: currentSettings.directPasteEnabled,
             targetApp: resolvedTarget,
             playSound: currentSettings.soundEffectsEnabled,
@@ -831,12 +1061,19 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if Self.shouldClearStackAfterPasteAll(outcome: outcome) {
+                        self.invalidateClearUndo()
                         _ = try? self.store.removeStackEntries(entryIDs: mergeableEntryIDs)
                         self.refreshAfterQueueMutation()
                         if skippedCount > 0 {
                             let message = skippedAreImages
-                                ? L10n.text("Pasted \(mergedCount) items · \(skippedCount) image(s) kept in stack", zh: "已合并粘贴 \(mergedCount) 项 · 保留 \(skippedCount) 项图片在队列中")
-                                : L10n.text("Pasted \(mergedCount) items · \(skippedCount) non-mergeable item(s) kept", zh: "已合并粘贴 \(mergedCount) 项 · 保留 \(skippedCount) 项不可合并条目")
+                                ? L10n.text(
+                                    "Pasted \(mergedCount) items (\(activeSeparator.localizedTitle)) · \(skippedCount) image(s) kept",
+                                    zh: "已合并粘贴 \(mergedCount) 项（\(activeSeparator.localizedTitle)）· 保留 \(skippedCount) 项图片"
+                                )
+                                : L10n.text(
+                                    "Pasted \(mergedCount) items · \(skippedCount) non-mergeable item(s) kept",
+                                    zh: "已合并粘贴 \(mergedCount) 项 · 保留 \(skippedCount) 项不可合并条目"
+                                )
                             self.onHUDNotification?(message, .info)
                         } else if outcome == .copiedOnlyDisabled && !self.panel.isVisible {
                             self.onHUDNotification?(L10n.text("Copied \(mergedCount) items combined", zh: "已合并复制 \(mergedCount) 项"), .info)
@@ -851,12 +1088,10 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         )
     }
 
-    /// Updates the persistent warning banner and dispatches unified global HUD notifications after a single-item paste.
     private func handleSinglePasteOutcome(_ outcome: PasteOutcome, remainingCount: Int) {
         switch outcome {
         case .copiedOnlyNoAccessibility:
             refreshWarningBanner(accessibilityPasteFailure: true)
-            // Surface the global HUD/callback whenever the panel is hidden or capturePaused occupies the banner slot.
             if !panel.isVisible || activeWarningBannerMode != .accessibilityRequired(afterPasteFailure: true) {
                 if let onAccessibilityRequired {
                     onAccessibilityRequired()
@@ -877,7 +1112,6 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         }
     }
 
-    /// Synchronizes either the visible floating table view or hidden badge observers immediately after a stack mutation.
     private func refreshAfterQueueMutation() {
         if panel.isVisible {
             lastRenderedSignature = nil
@@ -891,6 +1125,11 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
 
     /// Returns the number of queued Paste Stack entries.
     public func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
+
+    /// Supplies a custom row view suppressing AppKit's opaque blue highlight bar so card focus rings render cleanly.
+    public func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        StackTableRowView()
+    }
 
     /// Supplies a pasteboard writer carrying the dragged entry ID for internal reordering.
     public func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
@@ -916,6 +1155,7 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
             if dropOperation == .on || clampedRow != row {
                 tableView.setDropRow(clampedRow, dropOperation: .above)
             }
+            setExternalDropHighlighted(true, insertRow: clampedRow)
             return .copy
         }
         return []
@@ -942,6 +1182,7 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
             var reordered = entries.filter { !draggedSet.contains($0.id) }
             reordered.insert(contentsOf: movingEntries, at: max(0, min(clampedRow - countAboveTarget, reordered.count)))
 
+            invalidateClearUndo()
             try? store.reorderStack(orderedEntryIDs: reordered.map(\.id))
             entries = reordered
             lastRenderedSignature = RenderSignature.make(entries: reordered, lifo: currentSettings.stackLIFO)
@@ -956,15 +1197,29 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         return acceptExternalItemDrop(itemIDs: itemIDs, atRow: row)
     }
 
-    /// Builds or reuses the cell view representing a queued stack entry.
+    /// Builds or reuses the miniature card cell representing a queued stack entry.
     public func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard entries.indices.contains(row) else { return nil }
         let cell = (tableView.makeView(withIdentifier: Self.cellIdentifier, owner: self) as? StackEntryCellView)
             ?? StackEntryCellView(identifier: Self.cellIdentifier)
         // Row 0 is always the next entry to paste regardless of FIFO or LIFO mode.
-        cell.configure(entry: entries[row], displayIndex: row + 1, isNext: row == 0) { [weak self] entryID in
-            self?.removeEntry(entryID: entryID)
-        }
+        cell.configure(
+            entry: entries[row],
+            displayIndex: row + 1,
+            isNext: row == 0,
+            isSelected: tableView.selectedRowIndexes.contains(row),
+            thumbCache: thumbCache,
+            instantNoAnimation: currentSettings.instantShowNoAnimation,
+            onMoveToTop: { [weak self] entryID in
+                self?.moveEntryToTop(entryID: entryID)
+            },
+            onQuickLook: { [weak self] entryID in
+                self?.openQuickLook(forEntryID: entryID)
+            },
+            onRemove: { [weak self] entryID in
+                self?.removeEntry(entryID: entryID)
+            }
+        )
         return cell
     }
 
@@ -975,7 +1230,8 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
     /// - Returns: `true` if items were persisted and inserted cleanly.
     @discardableResult
     func acceptExternalItemDrop(itemIDs: [Int64], atRow row: Int) -> Bool {
-        setExternalDropHighlighted(false)
+        setExternalDropHighlighted(false, insertRow: nil)
+        invalidateClearUndo()
         let orderedItemIDs = ShelfPanelController.orderedItemIDsForStackEnqueue(itemIDs) { [store] in store.item(id: $0) }
         let existingEntryIDs = store.stackEntries().map(\.id)
         var pushedEntryIDs: [Int64] = []
@@ -1006,7 +1262,6 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         return true
     }
 
-    /// Extracts dragged ClipJet item IDs encoded under `CardView.itemIDsPasteboardType`.
     private static func extractDraggedItemIDs(from info: any NSDraggingInfo) -> [Int64] {
         (info.draggingPasteboard.pasteboardItems ?? []).flatMap { pbItem -> [Int64] in
             guard let raw = pbItem.string(forType: CardView.itemIDsPasteboardType) else { return [] }
@@ -1014,23 +1269,55 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         }
     }
 
-    // MARK: - Actions, Focus Handoff & Warning Banner
+    // MARK: - Actions, Menus & Focus Handoff
 
-    @objc private func handleOrderChanged(_ sender: NSSegmentedControl) {
-        let lifo = (sender.selectedSegment == 1)
-        store.updateSettings { $0.stackLIFO = lifo }
-        currentSettings.stackLIFO = lifo
-        lastRenderedSignature = nil
-        reloadData()
+    @objc private func handleCloseDotClicked() {
+        panel.performClose(nil)
     }
 
-    @objc private func handlePasteNextClicked() { pasteNext(plainText: plainCheckbox.state == .on, targetApp: nil) }
-    @objc private func handlePasteAllClicked() { pasteAll(targetApp: nil) }
+    @objc private func handleOrderToggleClicked() {
+        let lifo = !currentSettings.stackLIFO
+        store.updateSettings { $0.stackLIFO = lifo }
+        currentSettings.stackLIFO = lifo
+        syncHeaderControls()
+        lastRenderedSignature = nil
+        reloadData()
+        onHUDNotification?(
+            lifo
+                ? L10n.text("Order: LIFO (Newest first — top row is next)", zh: "已切换：后复制先贴（LIFO）— 顶部为下一项")
+                : L10n.text("Order: FIFO (Oldest first — top row is next)", zh: "已切换：先复制先贴（FIFO）— 顶部为下一项"),
+            .info
+        )
+    }
+
+    @objc private func handlePasteNextClicked() {
+        pasteNext(plainText: plainCheckbox.state == .on, targetApp: nil)
+    }
+
+    @objc private func handleClearClicked() {
+        clearStackWithUndo()
+    }
+
+    @objc private func handleSelectSeparator(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let sep = PasteAllSeparator(rawValue: raw) else { return }
+        setPasteAllSeparator(sep)
+    }
 
     @objc private func handleRowDoubleClicked() {
         let row = tableView.clickedRow
         guard entries.indices.contains(row) else { return }
         enqueuePaste(.pasteEntry(entryID: entries[row].id, plainTextOverride: nil, targetApp: nil))
+    }
+
+    @objc private func handleContextMoveToTop(_ sender: NSMenuItem) {
+        guard let entryID = sender.representedObject as? Int64 else { return }
+        moveEntryToTop(entryID: entryID)
+    }
+
+    @objc private func handleContextQuickLook(_ sender: NSMenuItem) {
+        guard let entryID = sender.representedObject as? Int64 else { return }
+        openQuickLook(forEntryID: entryID)
     }
 
     @objc private func handleContextPasteItem(_ sender: NSMenuItem) {
@@ -1055,35 +1342,22 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         }
     }
 
-    /// Prompts with a destructive confirmation alert before clearing a non-empty Paste Stack.
-    @objc private func handleClearClicked() {
-        guard !entries.isEmpty else { return }
-        let count = entries.count
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L10n.text("Clear Paste Stack?", zh: "确认清空粘贴队列？")
-        alert.informativeText = L10n.text(
-            "All \(count) queued \(count == 1 ? "item" : "items") will be removed from the Paste Stack. Original clipboard history items will not be deleted.",
-            zh: "将清空粘贴队列中的全部 \(count) 个条目，不会删除剪贴板历史中的原始记录。"
-        )
-        let clearAction = alert.addButton(withTitle: L10n.text("Clear Stack", zh: "清空队列"))
-        clearAction.hasDestructiveAction = true
-        clearAction.keyEquivalent = "" // Prevent accidental Return confirmation.
-        let cancelAction = alert.addButton(withTitle: L10n.text("Cancel", zh: "取消"))
-        cancelAction.keyEquivalent = "\u{1b}"
-        alert.window.level = NSWindow.Level(rawValue: Theme.toastWindowLevel.rawValue + 1)
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-
-        do {
-            try store.clearStack()
-            reloadData()
-        } catch {
-            onHUDNotification?(L10n.text("Failed to clear stack: \(error.localizedDescription)", zh: "清空队列失败：\(error.localizedDescription)"), .warning)
+    private func buildSeparatorMenu() -> NSMenu {
+        let menu = NSMenu()
+        let header = NSMenuItem(title: L10n.text("Join Separator", zh: "合并分隔符"), action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(.separator())
+        for sep in PasteAllSeparator.allCases {
+            let item = NSMenuItem(title: sep.localizedTitle, action: #selector(handleSelectSeparator(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = sep.rawValue
+            item.state = (sep == pasteAllSeparator) ? .on : .off
+            menu.addItem(item)
         }
+        return menu
     }
 
-    /// Builds the right-click context menu for a stack row.
     private func buildRowContextMenu(for row: Int) -> NSMenu? {
         guard entries.indices.contains(row) else { return nil }
         let entryID = entries[row].id
@@ -1096,17 +1370,72 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         }
         addMenuItem(L10n.text("Paste This Item", zh: "粘贴此项"), action: #selector(handleContextPasteItem(_:)))
         addMenuItem(L10n.text("Paste as Plain Text", zh: "粘贴为纯文本"), action: #selector(handleContextPastePlainItem(_:)))
+        if row > 0 {
+            addMenuItem(L10n.text("Move to Top (Set as Next)", zh: "移至队首（设为下一项）"), action: #selector(handleContextMoveToTop(_:)))
+        }
+        addMenuItem(L10n.text("Quick Look (Space)", zh: "快速预览 (Space)"), action: #selector(handleContextQuickLook(_:)))
         menu.addItem(.separator())
         addMenuItem(L10n.text("Remove from Stack", zh: "从队列移除"), action: #selector(handleContextRemoveItem(_:)))
         return menu
     }
 
+    private func openQuickLook(forEntryID entryID: Int64) {
+        guard let row = entries.firstIndex(where: { $0.id == entryID }) else { return }
+        if tableView.selectedRow != row {
+            selectRow(row, makeKey: false)
+        }
+        guard let item = entries[row].item ?? store.item(id: entries[row].itemID) else { return }
+        onRequestQuickLook?(item)
+    }
+
     private func removeEntry(entryID: Int64) {
+        invalidateClearUndo()
         _ = try? store.removeStackEntry(entryID: entryID)
         reloadData()
     }
 
-    /// Selects and scrolls to a valid row index, optionally promoting the panel to key window.
+    private func invalidateClearUndo() {
+        clearUndoWorkItem?.cancel()
+        clearUndoWorkItem = nil
+        clearUndoSnapshot = nil
+        clearUndoGeneration &+= 1
+    }
+
+    /// Runs a smooth fade/slide-up removal animation when exactly one entry exited the queue and ordering is otherwise intact.
+    private func animateSingleRowRemovalIfEligible(
+        previous: [PasteStackEntry],
+        latest: [PasteStackEntry],
+        previousSelectedID: Int64?
+    ) -> Bool {
+        guard previous.count == latest.count + 1, tableView.numberOfRows == previous.count else { return false }
+        let latestIDs = Set(latest.map(\.id))
+        guard let removedIndex = previous.firstIndex(where: { !latestIDs.contains($0.id) }) else { return false }
+        var remaining = previous
+        remaining.remove(at: removedIndex)
+        guard remaining.map(\.id) == latest.map(\.id) else { return false }
+        // Only animate when remaining rows keep identical visual fingerprints (no simultaneous content edits).
+        guard RenderSignature.make(entries: remaining, lifo: currentSettings.stackLIFO)
+            == RenderSignature.make(entries: latest, lifo: currentSettings.stackLIFO) else {
+            return false
+        }
+
+        tableReloadCount += 1
+        tableView.beginUpdates()
+        tableView.removeRows(at: IndexSet(integer: removedIndex), withAnimation: [.effectFade, .slideUp])
+        tableView.endUpdates()
+
+        if !latest.isEmpty {
+            let affectedStart = min(removedIndex, latest.count - 1)
+            let refreshRows = IndexSet(integersIn: affectedStart..<latest.count)
+            tableView.reloadData(forRowIndexes: refreshRows, columnIndexes: IndexSet(integer: 0))
+            if let previousSelectedID,
+               let restoredRow = latest.firstIndex(where: { $0.id == previousSelectedID }) {
+                tableView.selectRowIndexes(IndexSet(integer: restoredRow), byExtendingSelection: false)
+            }
+        }
+        return true
+    }
+
     private func selectRow(_ row: Int, makeKey: Bool) {
         guard entries.indices.contains(row) else { return }
         if makeKey && !panel.isKeyWindow { panel.makeKey() }
@@ -1188,18 +1517,27 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         }
     }
 
-    /// Resolves the external target application for direct pasting using the shared `ExternalAppTracker`.
     private func resolveTargetApp(explicit: NSRunningApplication?) -> NSRunningApplication? {
         if let targetAppResolverOverride { return targetAppResolverOverride(explicit) }
         return externalAppTracker.resolveTargetApp(explicit: explicit)
     }
 
-    private func setExternalDropHighlighted(_ highlighted: Bool) {
-        guard isExternalDropHighlighted != highlighted else { return }
+    private func setExternalDropHighlighted(_ highlighted: Bool, insertRow: Int?) {
+        let clampedRow = insertRow.map { max(0, min($0, entries.count)) }
+        if isExternalDropHighlighted == highlighted && proposedExternalInsertRow == clampedRow {
+            return
+        }
         isExternalDropHighlighted = highlighted
-        tableContainerView.layer?.borderWidth = highlighted ? 1.5 : 0
-        tableContainerView.layer?.borderColor = highlighted ? NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor : nil
-        tableContainerView.layer?.backgroundColor = highlighted ? NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor : NSColor.clear.cgColor
+        proposedExternalInsertRow = highlighted ? clampedRow : nil
+        externalDropBox.isHidden = !highlighted
+        externalDropBadge.isHidden = !highlighted
+        if highlighted {
+            if let clampedRow, !entries.isEmpty {
+                externalDropLabel.stringValue = L10n.text("Drop to insert at #\(clampedRow + 1)", zh: "松手加入第 \(clampedRow + 1) 位")
+            } else {
+                externalDropLabel.stringValue = L10n.text("Drop to add to Paste Stack", zh: "松手加入粘贴队列")
+            }
+        }
     }
 
     private func syncPlainCheckboxFromGlobalSettingIfChanged(_ globalAlwaysPlain: Bool) {
@@ -1221,35 +1559,101 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         onStackStateChanged(resolvedCount, isRecording)
     }
 
+    private func updateCountBadgeAppearance() {
+        countBadgeLabel.stringValue = "\(entries.count)"
+        backgroundView.effectiveAppearance.performAsCurrentDrawingAppearance {
+            titleLabel.textColor = StackPalette.textPrimary
+            countBadgeLabel.textColor = StackPalette.textTertiary
+            copyOnlyLabel.textColor = StackPalette.textTertiary
+            footerDividerLine.layer?.backgroundColor = StackPalette.hairline.cgColor
+        }
+    }
+
+    private func syncHeaderControls() {
+        orderToggleButton.update(lifo: currentSettings.stackLIFO)
+        recordingPillView.update(
+            isRecording: currentSettings.stackCaptureEnabled,
+            isPaused: currentSettings.capturePaused,
+            instantNoAnimation: currentSettings.instantShowNoAnimation
+        )
+    }
+
+    private func syncFooterControls() {
+        let isEmpty = entries.isEmpty
+        let hasMergeable = entries.contains { $0.item?.type != .image }
+        let direct = currentSettings.directPasteEnabled
+        let shortcut = currentSettings.stackPasteNextHotkey.displayString
+
+        pasteNextButton.configure(
+            caption: direct
+                ? L10n.text("Paste Next", zh: "粘贴下一项")
+                : L10n.text("Copy Next", zh: "复制下一项"),
+            shortcut: shortcut
+        )
+        pasteNextButton.isEnabled = !isEmpty
+
+        let pasteAllTitle = direct
+            ? L10n.text("Paste All", zh: "全部粘贴")
+            : L10n.text("Copy All", zh: "全部复制")
+        let sepName = pasteAllSeparator.localizedTitle
+        let pasteAllMainTip: String
+        if !isEmpty && !hasMergeable {
+            pasteAllMainTip = L10n.text(
+                "Paste All merges text and file paths only (images cannot be combined)",
+                zh: "全部粘贴仅合并文本与文件路径（纯图片无法合并）"
+            )
+        } else if direct {
+            pasteAllMainTip = L10n.text(
+                "Combine and paste all text/file items using \(sepName)",
+                zh: "按当前分隔符（\(sepName)）合并粘贴全部文本与文件条目"
+            )
+        } else {
+            pasteAllMainTip = L10n.text(
+                "Combine and copy all text/file items using \(sepName)",
+                zh: "按当前分隔符（\(sepName)）合并复制全部文本与文件条目"
+            )
+        }
+        let sepTip = L10n.text(
+            "Choose join separator (current: \(sepName))",
+            zh: "选择合并分隔符（当前：\(sepName)）"
+        )
+        pasteAllSplitView.configure(title: pasteAllTitle, mainTooltip: pasteAllMainTip, separatorTooltip: sepTip)
+        pasteAllSplitView.isEnabled = !isEmpty && hasMergeable
+
+        clearButton.isEnabled = !isEmpty
+        clearButton.configure(
+            accessibilityTitle: L10n.text("Clear", zh: "清空"),
+            tooltip: L10n.text("Clear stack (undo available for 5s)", zh: "清空队列（5 秒内可在提示条撤销）")
+        )
+
+        copyOnlyLabel.stringValue = L10n.text("· Copy Only", zh: "· 仅复制")
+        copyOnlyLabel.isHidden = direct
+    }
+
     private func applyLocalization() {
         let title = L10n.text("Paste Stack", zh: "粘贴队列")
         panel.title = title
         titleLabel.stringValue = title
-        orderSegmented.setLabel(L10n.text("FIFO (Oldest)", zh: "先复制先贴"), forSegment: 0)
-        orderSegmented.setLabel(L10n.text("LIFO (Newest)", zh: "后复制先贴"), forSegment: 1)
-        orderSegmented.setToolTip(L10n.text("FIFO — Paste oldest copied item first (top row is next)", zh: "先复制先贴（FIFO）— 列表顶部始终为下一项"), forSegment: 0)
-        orderSegmented.setToolTip(L10n.text("LIFO — Paste newest copied item first (top row is next)", zh: "后复制先贴（LIFO）— 列表顶部始终为下一项"), forSegment: 1)
-        emptyStateView.applyLocalization()
-        plainCheckbox.title = L10n.text("Plain", zh: "纯文本")
-        plainCheckbox.toolTip = L10n.text(
-            "Paste stack items as plain text (defaults to Settings > Always Paste Plain Text; toggle here to override for this stack)",
-            zh: "以纯文本粘贴队列条目（默认跟随「设置 > 始终粘贴为纯文本」，可在此临时覆盖）"
+        closeDotButton.configure(accessibilityLabel: L10n.text("Close", zh: "关闭"))
+        emptyStateView.applyLocalization(isRecording: currentSettings.stackCaptureEnabled)
+        plainCheckbox.configure(
+            title: L10n.text("Plain", zh: "纯文本"),
+            tooltip: L10n.text(
+                "Paste stack items as plain text (defaults to Settings > Always Paste Plain Text; toggle here to override for this stack)",
+                zh: "以纯文本粘贴队列条目（默认跟随「设置 > 始终粘贴为纯文本」，可在此临时覆盖）"
+            )
         )
-        let shortcut = currentSettings.stackPasteNextHotkey.displayString
-        pasteNextButton.title = shortcut.isEmpty
-            ? L10n.text("Paste Next", zh: "粘贴下一项")
-            : L10n.text("Paste Next (\(shortcut))", zh: "粘贴下一项 (\(shortcut))")
-        pasteAllButton.title = L10n.text("Paste All", zh: "全部粘贴")
-        clearButton.title = L10n.text("Clear", zh: "清空")
+        updateCountBadgeAppearance()
+        syncHeaderControls()
+        syncFooterControls()
         refreshWarningBanner()
     }
 
-    private func syncHeaderControls() {
-        orderSegmented.selectedSegment = currentSettings.stackLIFO ? 1 : 0
-        recordingPillView.update(
-            isRecording: currentSettings.stackCaptureEnabled,
-            isPaused: currentSettings.capturePaused
-        )
+    private func alignChromeWithWindowMetrics() {
+        backgroundView.setDividerPositions(topFromTop: 40, bottomFromBottom: 40)
+        backgroundView.effectiveAppearance.performAsCurrentDrawingAppearance {
+            footerDividerLine.layer?.backgroundColor = StackPalette.hairline.cgColor
+        }
     }
 
     private func savePanelFrameIfConfigured() {
@@ -1263,6 +1667,7 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         panel.title = "Paste Stack"
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
+        panel.titlebarSeparatorStyle = .none
         panel.isFloatingPanel = true
         panel.becomesKeyOnlyIfNeeded = true
         // Disable show/hide transitions so cycling window order to release key focus never flickers.
@@ -1274,6 +1679,7 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isMovableByWindowBackground = true
         panel.delegate = self
+        panel.standardWindowButton(.closeButton)?.isHidden = true
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
         panel.onEscapeKey = { [weak self] in self?.handleKeyAction(.escape) }
@@ -1294,74 +1700,81 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
     }
 
     private func configureUI() {
-        let effectView = NSVisualEffectView()
-        effectView.material = .sidebar
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.autoresizingMask = [.width, .height]
-        panel.contentView = effectView
+        backgroundView.autoresizingMask = [.width, .height]
+        backgroundView.onLayout = { [weak self] in
+            self?.alignChromeWithWindowMetrics()
+        }
+        panel.contentView = backgroundView
 
-        // Header: title, queue count badge, recording pill, FIFO/LIFO toggle, and single priority warning banner
-        titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
-        titleLabel.textColor = .labelColor
+        // Ultra-quiet 40pt single-row header: [close dot] Paste Stack [count] [· Copy Only] ... [Rec] [Order]
+        headerContainer.translatesAutoresizingMaskIntoConstraints = false
 
-        countBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        countBadgeLabel.textColor = .secondaryLabelColor
-        countBadgeLabel.alignment = .center
-        countBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        closeDotButton.target = self
+        closeDotButton.action = #selector(handleCloseDotClicked)
+        closeDotButton.translatesAutoresizingMaskIntoConstraints = false
 
-        let badgeContainer = NSView()
-        badgeContainer.wantsLayer = true
-        badgeContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
-        badgeContainer.layer?.cornerRadius = 9
-        badgeContainer.translatesAutoresizingMaskIntoConstraints = false
-        badgeContainer.addSubview(countBadgeLabel)
-        NSLayoutConstraint.activate([
-            countBadgeLabel.leadingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: 7),
-            countBadgeLabel.trailingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: -7),
-            countBadgeLabel.topAnchor.constraint(equalTo: badgeContainer.topAnchor, constant: 2),
-            countBadgeLabel.bottomAnchor.constraint(equalTo: badgeContainer.bottomAnchor, constant: -2)
-        ])
+        titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        countBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        countBadgeLabel.alignment = .left
+        countBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        countBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        copyOnlyLabel.font = .systemFont(ofSize: 10.5, weight: .regular)
+        copyOnlyLabel.setContentHuggingPriority(.required, for: .horizontal)
+        copyOnlyLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        copyOnlyLabel.isHidden = true
 
         recordingPillView.translatesAutoresizingMaskIntoConstraints = false
+        recordingPillView.setContentHuggingPriority(.required, for: .horizontal)
+        recordingPillView.setContentCompressionResistancePriority(.required, for: .horizontal)
         recordingPillView.onToggleRecording = { [weak self] enabled in
             self?.setRecordingEnabled(enabled)
         }
 
-        let titleRow = NSStackView(views: [titleLabel, badgeContainer, NSView(), recordingPillView])
-        titleRow.orientation = .horizontal
-        titleRow.alignment = .centerY
-        titleRow.spacing = 6
+        orderToggleButton.target = self
+        orderToggleButton.action = #selector(handleOrderToggleClicked)
+        orderToggleButton.translatesAutoresizingMaskIntoConstraints = false
 
-        orderSegmented.controlSize = .small
-        orderSegmented.segmentStyle = .rounded
-        orderSegmented.target = self
-        orderSegmented.action = #selector(handleOrderChanged(_:))
+        let headerSpacer = NSView()
+        headerSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
 
-        let controlsRow = NSStackView(views: [orderSegmented, NSView()])
-        controlsRow.orientation = .horizontal
-        controlsRow.alignment = .centerY
-        controlsRow.spacing = 4
+        headerRow.setViews(
+            [closeDotButton, titleLabel, countBadgeLabel, copyOnlyLabel, headerSpacer, recordingPillView, orderToggleButton],
+            in: .leading
+        )
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 6
+        headerRow.setCustomSpacing(5, after: closeDotButton)
+        headerRow.setCustomSpacing(4, after: countBadgeLabel)
+        headerRow.setCustomSpacing(2, after: recordingPillView)
+        headerRow.detachesHiddenViews = true
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+        headerContainer.addSubview(headerRow)
 
+        NSLayoutConstraint.activate([
+            headerRow.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 7.5),
+            headerRow.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -10),
+            headerRow.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor)
+        ])
+
+        // Full-bleed priority warning strip directly under the top 0.5pt hairline divider
         warningBanner.translatesAutoresizingMaskIntoConstraints = false
         warningBanner.isHidden = true
 
-        let headerStack = NSStackView(views: [titleRow, controlsRow, warningBanner])
-        headerStack.orientation = .vertical
-        headerStack.alignment = .leading
-        headerStack.spacing = 8
-        headerStack.translatesAutoresizingMaskIntoConstraints = false
-        titleRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor).isActive = true
-        controlsRow.widthAnchor.constraint(equalTo: headerStack.widthAnchor).isActive = true
-        warningBanner.widthAnchor.constraint(equalTo: headerStack.widthAnchor).isActive = true
-
-        // Reorderable queue table + drop-through empty state
+        // Full-bleed .plain queue table + minimalist empty state + dashed external drag overlay
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("StackColumn"))
         column.resizingMask = .autoresizingMask
         tableView.addTableColumn(column)
+        // Explicitly opt out of macOS's default `.inset` table style so rows span cleanly with single 6pt margins.
+        tableView.style = .plain
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.headerView = nil
-        tableView.rowHeight = 50
-        tableView.intercellSpacing = NSSize(width: 0, height: 2)
+        tableView.rowHeight = 46
+        tableView.intercellSpacing = NSSize(width: 0, height: 0)
         tableView.backgroundColor = .clear
         tableView.usesAlternatingRowBackgroundColors = false
         tableView.dataSource = self
@@ -1377,7 +1790,9 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
             return true
         }
         tableView.onClickedEmptyArea = { [weak self] in self?.resignKeyFocusToExternalApp() }
-        tableView.onExternalDropHighlightChanged = { [weak self] in self?.setExternalDropHighlighted($0) }
+        tableView.onExternalDropHighlightChanged = { [weak self] highlighted, row in
+            self?.setExternalDropHighlighted(highlighted, insertRow: row)
+        }
 
         let scrollView = NSScrollView()
         scrollView.documentView = tableView
@@ -1385,90 +1800,155 @@ public final class PasteStackController: NSObject, NSTableViewDataSource, NSTabl
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        tableContainerView.wantsLayer = true
-        tableContainerView.layer?.cornerRadius = 8
-        tableContainerView.layer?.cornerCurve = .continuous
+        externalDropBox.strokeColor = .controlAccentColor
+        externalDropBox.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.08)
+        externalDropBox.cornerRadius = 10
+        externalDropBox.lineWidth = 1.5
+        externalDropBox.isHidden = true
+        externalDropBox.translatesAutoresizingMaskIntoConstraints = false
+
+        externalDropBadge.wantsLayer = true
+        externalDropBadge.layer?.cornerRadius = 11
+        externalDropBadge.layer?.cornerCurve = .continuous
+        externalDropBadge.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        externalDropBadge.isHidden = true
+        externalDropBadge.translatesAutoresizingMaskIntoConstraints = false
+
+        externalDropLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        externalDropLabel.textColor = .white
+        externalDropLabel.translatesAutoresizingMaskIntoConstraints = false
+        externalDropBadge.addSubview(externalDropLabel)
+        NSLayoutConstraint.activate([
+            externalDropLabel.leadingAnchor.constraint(equalTo: externalDropBadge.leadingAnchor, constant: 10),
+            externalDropLabel.trailingAnchor.constraint(equalTo: externalDropBadge.trailingAnchor, constant: -10),
+            externalDropLabel.topAnchor.constraint(equalTo: externalDropBadge.topAnchor, constant: 3),
+            externalDropLabel.bottomAnchor.constraint(equalTo: externalDropBadge.bottomAnchor, constant: -3)
+        ])
+
         tableContainerView.translatesAutoresizingMaskIntoConstraints = false
         tableContainerView.addSubview(scrollView)
+        tableContainerView.addSubview(externalDropBox)
+        tableContainerView.addSubview(externalDropBadge)
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: tableContainerView.topAnchor, constant: 2),
-            scrollView.leadingAnchor.constraint(equalTo: tableContainerView.leadingAnchor, constant: 2),
-            scrollView.trailingAnchor.constraint(equalTo: tableContainerView.trailingAnchor, constant: -2),
-            scrollView.bottomAnchor.constraint(equalTo: tableContainerView.bottomAnchor, constant: -2)
+            scrollView.topAnchor.constraint(equalTo: tableContainerView.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: tableContainerView.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: tableContainerView.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: tableContainerView.bottomAnchor),
+
+            externalDropBox.topAnchor.constraint(equalTo: tableContainerView.topAnchor, constant: 6),
+            externalDropBox.leadingAnchor.constraint(equalTo: tableContainerView.leadingAnchor, constant: 6),
+            externalDropBox.trailingAnchor.constraint(equalTo: tableContainerView.trailingAnchor, constant: -6),
+            externalDropBox.bottomAnchor.constraint(equalTo: tableContainerView.bottomAnchor, constant: -6),
+
+            externalDropBadge.centerXAnchor.constraint(equalTo: tableContainerView.centerXAnchor),
+            externalDropBadge.bottomAnchor.constraint(equalTo: tableContainerView.bottomAnchor, constant: -10)
         ])
 
         emptyStateView.translatesAutoresizingMaskIntoConstraints = false
-
-        // Footer controls (do not bind "\r" on pasteNextButton so Return acts on selected list rows)
-        plainCheckbox.controlSize = .small
-        plainCheckbox.font = .systemFont(ofSize: 11.5)
-        plainCheckbox.state = currentSettings.alwaysPastePlainText ? .on : .off
-
-        for (button, action) in [
-            (pasteNextButton, #selector(handlePasteNextClicked)),
-            (pasteAllButton, #selector(handlePasteAllClicked)),
-            (clearButton, #selector(handleClearClicked))
-        ] {
-            button.bezelStyle = .rounded
-            button.controlSize = .small
-            button.keyEquivalent = ""
-            button.target = self
-            button.action = action
+        emptyStateView.onStartRecordingClicked = { [weak self] in
+            guard let self else { return }
+            if !self.currentSettings.stackCaptureEnabled {
+                self.setRecordingEnabled(true)
+                self.onHUDNotification?(L10n.text("Recording started — copies will be queued", zh: "已开启录制模式，复制内容将自动入队"), .info)
+            } else {
+                self.onHUDNotification?(L10n.text("Recording is already active — copy items to enqueue", zh: "录制模式已开启，在任意应用按 ⌘C 即可自动入队"), .info)
+            }
         }
 
-        let actionsRow = NSStackView(views: [pasteNextButton, pasteAllButton, NSView(), clearButton])
-        actionsRow.orientation = .horizontal
-        actionsRow.alignment = .centerY
-        actionsRow.spacing = 6
+        // Body stack keeps warning banner at 0pt height when hidden and spans full width cleanly at 320pt..500pt.
+        let bodyStack = NSStackView(views: [warningBanner, tableContainerView])
+        bodyStack.orientation = .vertical
+        bodyStack.alignment = .centerX
+        bodyStack.spacing = 0
+        bodyStack.detachesHiddenViews = true
+        bodyStack.translatesAutoresizingMaskIntoConstraints = false
+        warningBanner.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
+        tableContainerView.widthAnchor.constraint(equalTo: bodyStack.widthAnchor).isActive = true
 
-        let footerStack = NSStackView(views: [plainCheckbox, actionsRow])
-        footerStack.orientation = .vertical
-        footerStack.alignment = .leading
-        footerStack.spacing = 8
-        footerStack.translatesAutoresizingMaskIntoConstraints = false
-        actionsRow.widthAnchor.constraint(equalTo: footerStack.widthAnchor).isActive = true
+        // Single-row 40pt Raycast footer: [Plain] [Trash] ... [Neutral Paste Next ⌘⌥V] | [Paste All ▾]
+        footerContainer.translatesAutoresizingMaskIntoConstraints = false
 
-        let topSeparator = makeSeparator()
-        let bottomSeparator = makeSeparator()
-        [headerStack, topSeparator, tableContainerView, emptyStateView, bottomSeparator, footerStack].forEach {
-            effectView.addSubview($0)
+        plainCheckbox.state = currentSettings.alwaysPastePlainText ? .on : .off
+        plainCheckbox.translatesAutoresizingMaskIntoConstraints = false
+
+        clearButton.target = self
+        clearButton.action = #selector(handleClearClicked)
+
+        pasteNextButton.target = self
+        pasteNextButton.action = #selector(handlePasteNextClicked)
+        pasteNextButton.translatesAutoresizingMaskIntoConstraints = false
+
+        footerDividerLine.wantsLayer = true
+        footerDividerLine.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            footerDividerLine.widthAnchor.constraint(equalToConstant: 0.5),
+            footerDividerLine.heightAnchor.constraint(equalToConstant: 14)
+        ])
+
+        pasteAllSplitView.translatesAutoresizingMaskIntoConstraints = false
+        pasteAllSplitView.setContentHuggingPriority(.required, for: .horizontal)
+        pasteAllSplitView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        pasteAllSplitView.onPasteAll = { [weak self] in
+            self?.pasteAll(targetApp: nil)
+        }
+        pasteAllSplitView.menuProvider = { [weak self] in
+            self?.buildSeparatorMenu() ?? NSMenu()
+        }
+
+        let footerSpacer = NSView()
+        footerSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+
+        let footerRow = NSStackView(views: [
+            plainCheckbox,
+            clearButton,
+            footerSpacer,
+            pasteNextButton,
+            footerDividerLine,
+            pasteAllSplitView
+        ])
+        footerRow.orientation = .horizontal
+        footerRow.alignment = .centerY
+        footerRow.spacing = 2
+        footerRow.setCustomSpacing(4, after: pasteNextButton)
+        footerRow.setCustomSpacing(2, after: footerDividerLine)
+        footerRow.translatesAutoresizingMaskIntoConstraints = false
+        footerContainer.addSubview(footerRow)
+
+        NSLayoutConstraint.activate([
+            footerRow.leadingAnchor.constraint(equalTo: footerContainer.leadingAnchor, constant: 8),
+            footerRow.trailingAnchor.constraint(equalTo: footerContainer.trailingAnchor, constant: -8),
+            footerRow.centerYAnchor.constraint(equalTo: footerContainer.centerYAnchor)
+        ])
+
+        [headerContainer, bodyStack, emptyStateView, footerContainer].forEach {
+            backgroundView.addSubview($0)
         }
 
         NSLayoutConstraint.activate([
-            headerStack.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 30),
-            headerStack.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 14),
-            headerStack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor, constant: -14),
+            headerContainer.topAnchor.constraint(equalTo: backgroundView.topAnchor),
+            headerContainer.leadingAnchor.constraint(equalTo: backgroundView.leadingAnchor),
+            headerContainer.trailingAnchor.constraint(equalTo: backgroundView.trailingAnchor),
+            headerContainer.heightAnchor.constraint(equalToConstant: 40),
 
-            topSeparator.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 10),
-            topSeparator.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
-            topSeparator.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
-
-            tableContainerView.topAnchor.constraint(equalTo: topSeparator.bottomAnchor, constant: 4),
-            tableContainerView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 6),
-            tableContainerView.trailingAnchor.constraint(equalTo: effectView.trailingAnchor, constant: -6),
-            tableContainerView.bottomAnchor.constraint(equalTo: bottomSeparator.topAnchor, constant: -4),
+            bodyStack.topAnchor.constraint(equalTo: headerContainer.bottomAnchor),
+            bodyStack.leadingAnchor.constraint(equalTo: backgroundView.leadingAnchor),
+            bodyStack.trailingAnchor.constraint(equalTo: backgroundView.trailingAnchor),
+            bodyStack.bottomAnchor.constraint(equalTo: footerContainer.topAnchor),
 
             emptyStateView.centerXAnchor.constraint(equalTo: tableContainerView.centerXAnchor),
             emptyStateView.centerYAnchor.constraint(equalTo: tableContainerView.centerYAnchor),
-            emptyStateView.leadingAnchor.constraint(greaterThanOrEqualTo: tableContainerView.leadingAnchor, constant: 20),
-            emptyStateView.trailingAnchor.constraint(lessThanOrEqualTo: tableContainerView.trailingAnchor, constant: -20),
+            emptyStateView.leadingAnchor.constraint(equalTo: tableContainerView.leadingAnchor, constant: 16),
+            emptyStateView.trailingAnchor.constraint(equalTo: tableContainerView.trailingAnchor, constant: -16),
 
-            bottomSeparator.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
-            bottomSeparator.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
-            bottomSeparator.bottomAnchor.constraint(equalTo: footerStack.topAnchor, constant: -10),
-
-            footerStack.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 14),
-            footerStack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor, constant: -14),
-            footerStack.bottomAnchor.constraint(equalTo: effectView.bottomAnchor, constant: -12)
+            footerContainer.leadingAnchor.constraint(equalTo: backgroundView.leadingAnchor),
+            footerContainer.trailingAnchor.constraint(equalTo: backgroundView.trailingAnchor),
+            footerContainer.bottomAnchor.constraint(equalTo: backgroundView.bottomAnchor),
+            footerContainer.heightAnchor.constraint(equalToConstant: 40)
         ])
-    }
-
-    private func makeSeparator() -> NSBox {
-        let separator = NSBox()
-        separator.boxType = .separator
-        separator.translatesAutoresizingMaskIntoConstraints = false
-        return separator
+        updateCountBadgeAppearance()
     }
 }

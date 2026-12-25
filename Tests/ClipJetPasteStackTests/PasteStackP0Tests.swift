@@ -622,22 +622,29 @@ struct PasteStackP0Tests {
         controller.postPasteSettleDelayMs = 0
         store.updateSettings { $0.directPasteEnabled = false }
 
-        // Verify order segmented control labels and tooltips communicate execution semantics in both ZH and EN.
+        // Verify compact order toggle pill button labels and tooltips communicate execution semantics in both ZH and EN.
         let originalLang = L10n.currentLanguage
         defer { L10n.setLanguage(originalLang) }
-        let segmented = try #require(descendants(of: NSSegmentedControl.self, in: controller.window.contentView).first)
+        let orderButton = controller.orderToggleButtonForTesting
 
         L10n.setLanguage(.zhHans)
         controller.applySettings(store.settings())
-        #expect(segmented.label(forSegment: 0) == "先复制先贴")
-        #expect(segmented.label(forSegment: 1) == "后复制先贴")
-        #expect(segmented.toolTip(forSegment: 0)?.isEmpty == false)
-        #expect(segmented.toolTip(forSegment: 1)?.isEmpty == false)
+        #expect(orderButton.attributedTitle.string == "先贴新")
+        #expect(orderButton.toolTip?.contains("LIFO") == true)
+        #expect(orderButton.toolTip?.contains("顶部") == true)
 
         L10n.setLanguage(.en)
         controller.applySettings(store.settings())
-        #expect(segmented.label(forSegment: 0) == "FIFO (Oldest)")
-        #expect(segmented.label(forSegment: 1) == "LIFO (Newest)")
+        #expect(orderButton.attributedTitle.string == "LIFO")
+        #expect(orderButton.toolTip?.contains("Newest first") == true)
+
+        // Toggle back to FIFO via button action and confirm label flips cleanly.
+        orderButton.performClick(nil)
+        #expect(store.settings().stackLIFO == false)
+        #expect(orderButton.attributedTitle.string == "FIFO")
+        #expect(orderButton.toolTip?.contains("Oldest first") == true)
+        store.updateSettings { $0.stackLIFO = true }
+        controller.applySettings(store.settings())
 
         controller.pasteAll(targetApp: nil)
         await waitUntil { store.stackEntries().isEmpty }

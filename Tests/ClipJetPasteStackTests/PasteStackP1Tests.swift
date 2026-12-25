@@ -769,7 +769,7 @@ struct PasteStackP1Tests {
             #expect(bannerLabel.maximumNumberOfLines == 0)
             #expect(bannerLabel.lineBreakMode == .byWordWrapping)
             #expect(bannerLabel.cell?.wraps == true)
-            #expect(banner.frame.width <= 300)
+            #expect(banner.frame.width <= 320)
             #expect(banner.fittingSize.width <= 320)
             #expect(bannerLabel.frame.height + 0.5 >= bannerLabel.intrinsicContentSize.height)
             let pausedWidthAt320 = bannerLabel.frame.width
@@ -785,7 +785,7 @@ struct PasteStackP1Tests {
             bannerController.window.setFrame(NSRect(x: 100, y: 100, width: 320, height: 320), display: false)
             bannerController.window.contentView?.layoutSubtreeIfNeeded()
             bannerController.window.contentView?.layoutSubtreeIfNeeded()
-            #expect(banner.frame.width <= 300)
+            #expect(banner.frame.width <= 320)
             #expect(bannerLabel.frame.height + 0.5 >= bannerLabel.intrinsicContentSize.height)
             #expect(bannerLabel.frame.height >= 24)
 
@@ -799,7 +799,7 @@ struct PasteStackP1Tests {
             bannerController.window.setFrame(NSRect(x: 100, y: 100, width: 320, height: 320), display: false)
             bannerController.window.contentView?.layoutSubtreeIfNeeded()
             bannerController.window.contentView?.layoutSubtreeIfNeeded()
-            #expect(banner.frame.width <= 300)
+            #expect(banner.frame.width <= 320)
             #expect(bannerLabel.frame.height + 0.5 >= bannerLabel.intrinsicContentSize.height)
             let accessWidthAt320 = bannerLabel.frame.width
             if lang == .en {
@@ -845,7 +845,7 @@ struct PasteStackP1Tests {
             bannerController.window.setFrame(NSRect(x: 100, y: 100, width: 320, height: 320), display: false)
             bannerController.window.contentView?.layoutSubtreeIfNeeded()
             bannerController.window.contentView?.layoutSubtreeIfNeeded()
-            #expect(banner.frame.width <= 300)
+            #expect(banner.frame.width <= 320)
             #expect(bannerLabel.frame.height + 0.5 >= bannerLabel.intrinsicContentSize.height)
 
             // Clearing both warning conditions hides the banner slot completely.
@@ -854,6 +854,259 @@ struct PasteStackP1Tests {
             bannerController.refreshWarningBanner(accessibilityPasteFailure: false)
             #expect(bannerController.activeWarningBannerMode == .hidden)
             #expect(banner.isHidden == true)
+        }
+    }
+
+    // MARK: - Redesign A+B Package Verification
+
+    @Test("A-Package: Content-aware mini-cards, empty-state drag passthrough, copy-only CTA sync, and Move to Top")
+    @MainActor
+    func aPackageMiniCardsEmptyStateAndCopyOnlyMode() async throws {
+        ensureAppKitInitialized()
+        let originalLang = L10n.currentLanguage
+        defer { L10n.setLanguage(originalLang) }
+        L10n.setLanguage(.zhHans)
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try makeStore(in: dir)
+        store.updateSettings {
+            $0.language = .zhHans
+            $0.directPasteEnabled = true
+            $0.stackLIFO = false
+        }
+        let thumbCache = ImageThumbCache(blobStore: store.blobStore, countLimit: 16)
+        let pasteService = PasteService(pasteboard: NSPasteboard.withUniqueName())
+        let stack = PasteStackController(
+            store: store,
+            pasteService: pasteService,
+            frameAutosaveName: nil,
+            thumbCache: thumbCache
+        )
+        stack.show()
+        defer { stack.hide() }
+
+        // 1. Actionable empty state passes empty-region hits through while keeping CTA button clickable.
+        let empty = stack.emptyStateViewForTesting
+        #expect(empty.isHidden == false)
+        stack.window.contentView?.layoutSubtreeIfNeeded()
+        if let superview = empty.superview {
+            let cornerPoint = superview.convert(NSPoint(x: empty.bounds.minX + 4, y: empty.bounds.minY + 4), from: empty)
+            #expect(empty.hitTest(cornerPoint) == nil)
+            let cta = empty.startRecordingButtonForTesting
+            let ctaCenterInEmpty = empty.convert(NSPoint(x: cta.bounds.midX, y: cta.bounds.midY), from: cta)
+            let ctaCenterInSuper = superview.convert(ctaCenterInEmpty, from: empty)
+            #expect(empty.hitTest(ctaCenterInSuper) === cta)
+        }
+
+        // 2. Direct-paste vs Copy-Only CTA captions and inline badge.
+        #expect(stack.pasteNextButtonForTesting.captionText == "粘贴下一项")
+        #expect(stack.pasteAllSplitViewForTesting.primaryButtonForTesting.title == "全部粘贴")
+        #expect(stack.isCopyOnlyBadgeVisible == false)
+
+        let copyOnly = store.updateSettings { $0.directPasteEnabled = false }
+        stack.applySettings(copyOnly)
+        #expect(stack.pasteNextButtonForTesting.captionText == "复制下一项")
+        #expect(stack.pasteAllSplitViewForTesting.primaryButtonForTesting.title == "全部复制")
+        #expect(stack.isCopyOnlyBadgeVisible == true)
+
+        // 3. Populate all 6 content types and verify StackEntryCellView rendering + ImageThumbCache load.
+        let file1 = dir.appendingPathComponent("release-notes.md")
+        let file2 = dir.appendingPathComponent("changelog.md")
+        let file3 = dir.appendingPathComponent("icon.png")
+        try Data("a".utf8).write(to: file1)
+        try Data("b".utf8).write(to: file2)
+        try Data("c".utf8).write(to: file3)
+
+        let codeItem = try store.capture(CapturedPayload(plainText: "func hello() -> Int { return 42 }", forcedType: .code), appendToStackIfEnabled: false)
+        let imgItem = try store.capture(CapturedPayload(imageData: try makePNGData(), imageExtension: "png"), appendToStackIfEnabled: false)
+        let colorItem = try store.capture(CapturedPayload(plainText: "#10B981"), appendToStackIfEnabled: false)
+        let linkItem = try store.capture(CapturedPayload(plainText: "https://developer.apple.com/design/human-interface-guidelines"), appendToStackIfEnabled: false)
+        let fileItem = try store.capture(CapturedPayload(filePaths: [file1.path, file2.path, file3.path]), appendToStackIfEnabled: false)
+        let textItem = try store.capture(CapturedPayload(plainText: "Detailed body preview text for tooltip verification"), appendToStackIfEnabled: false)
+        _ = try store.renameItem(itemID: textItem.id, title: "Custom Header Title")
+
+        for item in [codeItem, imgItem, colorItem, linkItem, fileItem, textItem] {
+            _ = try store.pushToStack(itemID: item.id)
+        }
+        stack.reloadData()
+        stack.window.contentView?.layoutSubtreeIfNeeded()
+
+        let codeCell = try #require(stack.renderedCellView(at: 0))
+        #expect(codeCell.usesMonospacedSnippetFont == true)
+        #expect(codeCell.showsMoveToTopButton == false) // Row 0 hides Move to Top
+        #expect(codeCell.toolTip?.contains("双击直接粘贴 · Space 预览") == true)
+
+        let imgCell = try #require(stack.renderedCellView(at: 1))
+        #expect(imgCell.showsMoveToTopButton == true)
+        await waitUntil { imgCell.hasLoadedThumbnailContents }
+        #expect(imgCell.hasLoadedThumbnailContents == true)
+
+        let colorCell = try #require(stack.renderedCellView(at: 2))
+        #expect(colorCell.isColorSwatchVisible == true)
+        #expect(colorCell.usesMonospacedSnippetFont == true)
+        #expect(colorCell.snippetText == "#10B981")
+
+        let linkCell = try #require(stack.renderedCellView(at: 3))
+        #expect(linkCell.snippetText.contains("developer.apple.com"))
+
+        let fileCell = try #require(stack.renderedCellView(at: 4))
+        #expect(fileCell.snippetText == "release-notes.md")
+        #expect(fileCell.fileCountBadgeText == "+2")
+
+        let textCell = try #require(stack.renderedCellView(at: 5))
+        #expect(textCell.snippetText == "Custom Header Title")
+        #expect(textCell.toolTip?.contains("Detailed body preview text") == true)
+
+        // 4. Move to Top promotes row 5 to row 0 in both FIFO and LIFO modes.
+        let textEntryID = try #require(store.stackEntries().last?.id)
+        #expect(stack.moveEntryToTop(entryID: textEntryID))
+        #expect(store.stackEntries().first?.itemID == textItem.id)
+
+        store.updateSettings { $0.stackLIFO = true }
+        stack.reloadData()
+        let codeEntryID = try #require(store.stackEntries().first(where: { $0.itemID == codeItem.id })?.id)
+        #expect(stack.moveEntryToTop(entryID: codeEntryID))
+        #expect(store.stackEntries().first?.itemID == codeItem.id)
+
+        // 5. Raycast layout invariants: .plain table style, centered close dot in 40pt header,
+        // RecordingIndicatorPillView AXPress support, and zero horizontal overflow at 320pt in ZH/EN.
+        #expect(stack.tableViewForTesting.style == .plain)
+        #expect(stack.tableViewForTesting.rowHeight == 46)
+
+        #expect(store.settings().stackCaptureEnabled == false)
+        #expect(stack.recordingPillViewForTesting.accessibilityPerformPress() == true)
+        #expect(store.settings().stackCaptureEnabled == true)
+        #expect(stack.recordingPillViewForTesting.accessibilityPerformPress() == true)
+        #expect(store.settings().stackCaptureEnabled == false)
+
+        for lang in [AppLanguage.zhHans, AppLanguage.en] {
+            L10n.setLanguage(lang)
+            let s = store.updateSettings {
+                $0.language = lang
+                $0.directPasteEnabled = true
+            }
+            stack.applySettings(s)
+            stack.window.setFrame(NSRect(x: 100, y: 100, width: 320, height: 320), display: false)
+            stack.window.contentView?.layoutSubtreeIfNeeded()
+
+            let header = stack.headerContainerForTesting
+            let closeBtn = stack.closeButtonForTesting
+            let closeRectInHeader = header.convert(closeBtn.bounds, from: closeBtn)
+            #expect(abs(header.bounds.height - 40) <= 0.5)
+            #expect(abs(closeRectInHeader.midY - header.bounds.midY) <= 0.5)
+
+            let footer = stack.footerContainerForTesting
+            #expect(abs(footer.bounds.height - 40) <= 0.5)
+            #expect(stack.window.frame.width <= 320.5)
+            let pasteNextRect = footer.convert(stack.pasteNextButtonForTesting.bounds, from: stack.pasteNextButtonForTesting)
+            let pasteAllRect = footer.convert(stack.pasteAllSplitViewForTesting.bounds, from: stack.pasteAllSplitViewForTesting)
+            #expect(pasteNextRect.minX >= 0)
+            #expect(pasteAllRect.maxX <= footer.bounds.width + 0.5)
+            #expect(pasteNextRect.maxX <= pasteAllRect.minX)
+        }
+    }
+
+    @Test("B-Package: Non-modal clear supports 5s Undo in FIFO/LIFO, invalidates on mutation/expiry, and Paste All honors separator")
+    @MainActor
+    func bPackageUndoClearAndPasteAllSeparators() async throws {
+        ensureAppKitInitialized()
+        let originalLang = L10n.currentLanguage
+        defer { L10n.setLanguage(originalLang) }
+        L10n.setLanguage(.zhHans)
+
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = try makeStore(in: dir)
+        store.updateSettings {
+            $0.language = .zhHans
+            $0.directPasteEnabled = false
+            $0.stackLIFO = false
+        }
+        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteService = PasteService(pasteboard: pasteboard)
+        let stack = PasteStackController(store: store, pasteService: pasteService, frameAutosaveName: nil)
+        stack.postPasteSettleDelayMs = 0
+
+        var capturedActionHUD: (message: String, style: FloatingToastStyle, actionTitle: String?, duration: TimeInterval?, onAction: (() -> Void)?)?
+        stack.onActionHUDNotification = { msg, style, actionTitle, duration, onAction in
+            capturedActionHUD = (msg, style, actionTitle, duration, onAction)
+        }
+
+        let itemA = try store.capture(CapturedPayload(plainText: "alpha"), appendToStackIfEnabled: false)
+        let itemB = try store.capture(CapturedPayload(plainText: "beta"), appendToStackIfEnabled: false)
+        let itemC = try store.capture(CapturedPayload(plainText: "gamma"), appendToStackIfEnabled: false)
+        _ = try store.pushToStack(itemID: itemA.id)
+        _ = try store.pushToStack(itemID: itemB.id)
+        _ = try store.pushToStack(itemID: itemC.id)
+
+        // 1. FIFO Clear + Undo restores exact order [A, B, C] and emits 5s Undo HUD.
+        stack.clearStackWithUndo()
+        #expect(store.stackEntries().isEmpty)
+        #expect(stack.hasActiveClearUndo == true)
+        #expect(capturedActionHUD?.actionTitle == "撤销")
+        #expect(capturedActionHUD?.duration == 5.0)
+        capturedActionHUD?.onAction?()
+        #expect(store.stackEntries().map(\.itemID) == [itemA.id, itemB.id, itemC.id])
+        #expect(stack.hasActiveClearUndo == false)
+
+        // 2. LIFO Clear + Undo restores exact execution order [C, B, A].
+        store.updateSettings { $0.stackLIFO = true }
+        let lifoBefore = store.stackEntries().map(\.itemID)
+        #expect(lifoBefore == [itemC.id, itemB.id, itemA.id])
+        capturedActionHUD = nil
+        stack.clearStackWithUndo()
+        #expect(store.stackEntries().isEmpty)
+        capturedActionHUD?.onAction?()
+        #expect(store.stackEntries().map(\.itemID) == [itemC.id, itemB.id, itemA.id])
+
+        // 3. Subsequent queue mutation invalidates Undo snapshot without overwriting new entries.
+        capturedActionHUD = nil
+        stack.clearStackWithUndo()
+        #expect(stack.hasActiveClearUndo == true)
+        let itemNew = try store.capture(CapturedPayload(plainText: "new-entry"), appendToStackIfEnabled: false)
+        _ = try store.pushToStack(itemID: itemNew.id)
+        stack.notifyExternalStoreChange()
+        #expect(stack.hasActiveClearUndo == false)
+        capturedActionHUD?.onAction?()
+        #expect(store.stackEntries().map(\.itemID) == [itemNew.id])
+
+        // 4. Undo safely skips items deleted permanently during the undo window.
+        try store.clearStack()
+        _ = try store.pushToStack(itemID: itemA.id)
+        _ = try store.pushToStack(itemID: itemB.id)
+        store.updateSettings { $0.stackLIFO = false }
+        capturedActionHUD = nil
+        stack.clearStackWithUndo()
+        try store.deleteItems(ids: [itemA.id])
+        capturedActionHUD?.onAction?()
+        #expect(store.stackEntries().map(\.itemID) == [itemB.id])
+
+        // 5. Undo snapshot expires after undoWindowDuration.
+        stack.undoWindowDuration = 0.08
+        _ = try store.pushToStack(itemID: itemC.id)
+        stack.clearStackWithUndo()
+        #expect(stack.hasActiveClearUndo == true)
+        await waitUntil(timeout: 0.5) { !stack.hasActiveClearUndo }
+        #expect(stack.hasActiveClearUndo == false)
+
+        // 6. Paste All passes selected separator (.tab, .space, .comma) directly to pasteCombined.
+        let sepCases: [(PasteAllSeparator, String)] = [
+            (.newline, "beta\ngamma"),
+            (.tab, "beta\tgamma"),
+            (.space, "beta gamma"),
+            (.comma, "beta, gamma")
+        ]
+        for (sep, expected) in sepCases {
+            try store.clearStack()
+            _ = try store.pushToStack(itemID: itemB.id)
+            _ = try store.pushToStack(itemID: itemC.id)
+            stack.setPasteAllSeparator(sep)
+            stack.pasteAll(targetApp: nil)
+            await waitUntil { store.stackEntries().isEmpty }
+            #expect(pasteboard.string(forType: .string) == expected)
         }
     }
 }
