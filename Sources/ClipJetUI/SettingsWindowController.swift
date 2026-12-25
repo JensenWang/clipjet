@@ -762,7 +762,7 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
 
         let shortcutsBox = makeSectionBox(title: L10n.text("Keyboard Shortcuts", zh: "快捷键说明"), content: [shortcutsScrollView])
 
-        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
         let appIconImage = NSApp.applicationIconImage
             ?? NSImage(systemSymbolName: "doc.on.clipboard.fill", accessibilityDescription: "ClipJet")
             ?? NSImage()

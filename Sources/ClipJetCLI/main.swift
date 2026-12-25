@@ -104,7 +104,7 @@ private final class ClipJetMCPServer {
                 ],
                 "serverInfo": [
                     "name": "clipjet-cli",
-                    "version": "1.0.0"
+                    "version": "1.1.0"
                 ]
             ]
             writeResult(id: id, result: result)
