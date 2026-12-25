@@ -62,6 +62,10 @@ let package = Package(
         .testTarget(
             name: "ClipJetCoreTests",
             dependencies: ["ClipJetCore"]
+        ),
+        .testTarget(
+            name: "ClipJetPasteStackTests",
+            dependencies: ["ClipJetCore", "ClipJetSystem", "ClipJetUI"]
         )
     ]
 )

@@ -55,6 +55,9 @@ public final class HotkeyManager {
     /// Invoked on the main thread when a registered global hotkey is pressed.
     public var onTrigger: ((HotkeyAction) -> Void)?
 
+    /// Optional system-boundary override replacing Carbon `RegisterEventHotKey` in unit tests.
+    var registerOverride: ((HotkeyChord, HotkeyAction) -> Bool)?
+
     private let registryToken: UInt
     private var eventHandler: EventHandlerRef?
     private var hotKeyRefs: [HotkeyAction: EventHotKeyRef] = [:]
@@ -115,6 +118,9 @@ public final class HotkeyManager {
     public func register(_ chord: HotkeyChord, for action: HotkeyAction) -> Bool {
         if let existing = hotKeyRefs.removeValue(forKey: action) {
             UnregisterEventHotKey(existing)
+        }
+        if let registerOverride {
+            return registerOverride(chord, action)
         }
 
         let hotKeyID = EventHotKeyID(signature: Self.signature, id: action.rawValue)

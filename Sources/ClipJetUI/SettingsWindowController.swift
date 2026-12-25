@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 @MainActor
 public final class SettingsWindowController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     /// Validation outcome returned before persisting a newly recorded global shortcut.
-    public enum HotkeyValidationResult: Equatable, Sendable {
+    enum HotkeyValidationResult: Equatable, Sendable {
         /// Shortcut chord is unique across ClipJet's global shortcuts and does not collide with reserved system keys.
         case valid
         /// Shortcut chord duplicates another ClipJet global shortcut action.
@@ -182,7 +182,7 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
     ///   - action: Target global hotkey action being rebound.
     ///   - settings: Current persisted settings providing the other two global shortcut chords.
     /// - Returns: `.valid` when safe to persist, or a specific rejection reason.
-    public static func validateRecordedHotkey(
+    static func validateRecordedHotkey(
         _ chord: HotkeyChord,
         for action: HotkeyAction,
         settings: AppSettings
@@ -728,6 +728,11 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
             [makeKeycapLabel("⌘Delete"), makeMutedLabel(L10n.text("Delete selected card(s)", zh: "删除选中卡片"))],
             [makeKeycapLabel("⌘Z"), makeMutedLabel(L10n.text("Undo recent card deletion", zh: "撤销删除"))],
             [makeKeycapLabel("Esc"), makeMutedLabel(L10n.text("Clear search/filter/selection or close", zh: "逐级清空搜索、筛选、多选或关闭"))],
+            [makeKeycapLabel("↑ / ↓"), makeMutedLabel(L10n.text("Paste Stack: move selection up / down", zh: "粘贴队列：上下切换选中条目"))],
+            [makeKeycapLabel("Return / ⇧Return"), makeMutedLabel(L10n.text("Paste Stack: paste selected item / plain text", zh: "粘贴队列：粘贴选中项 / 纯文本粘贴"))],
+            [makeKeycapLabel("Delete"), makeMutedLabel(L10n.text("Paste Stack: remove selected item", zh: "粘贴队列：移除选中条目"))],
+            [makeKeycapLabel("Space"), makeMutedLabel(L10n.text("Paste Stack: Quick Look selected item", zh: "粘贴队列：快速预览选中条目"))],
+            [makeKeycapLabel("Esc (Stack)"), makeMutedLabel(L10n.text("Paste Stack: clear selection or close panel", zh: "粘贴队列：取消选中或关闭浮窗"))],
             [makeKeycapLabel("⌘Q"), makeMutedLabel(L10n.text("Quit ClipJet", zh: "退出 ClipJet"))]
         ])
         grid.rowSpacing = 5
@@ -942,7 +947,7 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         button.contentTintColor = conflicted ? .systemOrange : nil
         label.isHidden = !conflicted
         label.stringValue = conflicted
-            ? L10n.text("⚠︎ Conflict — click to rebind", zh: "⚠︎ 快捷键冲突，请点击修改")
+            ? L10n.text("⚠︎ In use by another app", zh: "⚠︎ 已被其他应用占用")
             : ""
     }
 
@@ -1019,7 +1024,64 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         }
     }
 
-    private func handleRecordedKeyEvent(_ event: NSEvent) -> NSEvent? {
+    /// Exposes the inline hotkey validation error text for automated UI verification.
+    var hotkeyValidationErrorText: String {
+        hotkeyValidationErrorLabel.isHidden ? "" : hotkeyValidationErrorLabel.stringValue
+    }
+
+    /// Returns the visible conflict warning text for a given global hotkey action, or `nil` when healthy.
+    /// - Parameter action: Global hotkey action row to inspect.
+    /// - Returns: Non-empty warning string when registration failed and warning is visible, otherwise `nil`.
+    func conflictWarningText(for action: HotkeyAction) -> String? {
+        let label: NSTextField
+        switch action {
+        case .toggleShelf: label = shelfConflictLabel
+        case .toggleStack: label = stackConflictLabel
+        case .pasteNextStack: label = stackPasteNextConflictLabel
+        }
+        return label.isHidden ? nil : label.stringValue
+    }
+
+    /// Collects all visible label texts rendered in the Shortcuts & About cheat-sheet tab.
+    /// - Returns: Array of label strings inside tab index 4, or empty if the tab is unavailable.
+    func shortcutCheatSheetTexts() -> [String] {
+        guard tabView.numberOfTabViewItems > 4,
+              let root = tabView.tabViewItem(at: 4).view else {
+            return []
+        }
+        var texts: [String] = []
+        func collect(in view: NSView) {
+            if let field = view as? NSTextField {
+                texts.append(field.stringValue)
+            }
+            for subview in view.subviews {
+                collect(in: subview)
+            }
+        }
+        collect(in: root)
+        return texts
+    }
+
+    /// Programmatically begins recording for `action` and processes a synthetic key event without installing a global monitor.
+    /// Used by unit tests to verify conflict rejection, inline messaging, and commit paths end-to-end.
+    /// - Parameters:
+    ///   - event: Synthetic key-down `NSEvent` carrying keyCode and modifierFlags.
+    ///   - action: Target global hotkey action being recorded.
+    func simulateRecordedKeyEvent(_ event: NSEvent, for action: HotkeyAction) {
+        let target: HotkeyTarget
+        switch action {
+        case .toggleShelf: target = .shelf
+        case .toggleStack: target = .stack
+        case .pasteNextStack: target = .stackPasteNext
+        }
+        recordingTarget = target
+        _ = handleRecordedKeyEvent(event)
+    }
+
+    /// Handles a key-down event captured while recording a global shortcut, rejecting reserved or duplicate chords inline.
+    /// - Parameter event: Incoming key-down event.
+    /// - Returns: `nil` once consumed by the recorder.
+    func handleRecordedKeyEvent(_ event: NSEvent) -> NSEvent? {
         if event.keyCode == 53 {
             hotkeyValidationError = nil
             stopRecordingHotkey(restoreRegistration: true)
@@ -1508,8 +1570,8 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         alert.alertStyle = .warning
         alert.messageText = L10n.text("Clear Unpinned History?", zh: "确认清空未固定的历史记录？")
         alert.informativeText = L10n.text(
-            "All unpinned clipboard history items will be removed permanently. Items in pinboards are preserved.",
-            zh: "所有未加入分类（Pinboard）的历史记录将被永久删除，已固定内容会保留。"
+            "All unpinned clipboard history items will be removed permanently. Items in pinboards and the Paste Stack are preserved.",
+            zh: "所有未加入分类（Pinboard）的历史记录将被永久删除，已固定内容与粘贴队列中的条目会保留。"
         )
         alert.addButton(withTitle: L10n.text("Clear History", zh: "清空历史"))
         alert.addButton(withTitle: L10n.text("Cancel", zh: "取消"))

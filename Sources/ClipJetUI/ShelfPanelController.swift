@@ -2230,6 +2230,8 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     public var onAccessibilityRequired: (() -> Void)?
     /// Optional screen selection provider consulted before falling back to the display under the mouse cursor.
     public var preferredScreenProvider: (() -> NSScreen?)?
+    /// Optional predicate exempting clicks on auxiliary floating panels (such as Paste Stack) from dismissing the Shelf.
+    public var shouldIgnoreOutsideClick: ((_ screenPoint: NSPoint, _ localWindow: NSWindow?) -> Bool)?
 
     /// Current screen frame of the shelf panel (used to position auxiliary windows without overlap).
     public var panelFrame: NSRect { panel.frame }
@@ -2237,11 +2239,18 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     public var panelScreen: NSScreen? { panel.screen ?? resolvedTargetScreen() }
     /// Window level assigned to the shelf panel.
     public var windowLevel: NSWindow.Level { panel.level }
+    /// Current tooltip displayed on the Shelf's Paste Stack toolbar button (exposed internally for localization tests).
+    var stackButtonTooltip: String? { stackButton.toolTip }
+    /// Current queued entry count displayed on the Shelf's Paste Stack toolbar badge.
+    var stackBadgeCountValue: Int { stackBadgeCount }
+    /// Whether the Shelf's Paste Stack toolbar button currently renders the active red recording indicator.
+    var isStackRecordingIndicatorActive: Bool { stackIsRecording }
 
     private let store: ClipJetStore
     private let pasteService: PasteService
     private let watcher: PasteboardWatcher
     private let thumbCache: ImageThumbCache
+    private let externalAppTracker: ExternalAppTracker
 
     private let panel: ShelfPanel
     private let visualEffectView = NSVisualEffectView()
@@ -2358,7 +2367,6 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     private var settings: AppSettings
     private var isPanelShown: Bool = false
     private var isUpdatingLayout: Bool = false
-    private weak var previousActiveApp: NSRunningApplication?
     private var items: [ClipboardItem] = []
     private var pinboards: [Pinboard] = []
     private var appFacets: [SourceAppFacet] = []
@@ -2394,22 +2402,25 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         isPanelShown && panel.isVisible
     }
 
-    /// Creates a shelf controller wired to ClipJet's persistent store, paste service, watcher, and thumbnail cache.
+    /// Creates a shelf controller wired to ClipJet's persistent store, paste service, watcher, thumbnail cache, and external app tracker.
     /// - Parameters:
     ///   - store: Central SQLite + blob store.
     ///   - pasteService: Service writing payloads and synthesizing `⌘V`.
     ///   - watcher: Pasteboard watcher notified of ClipJet-initiated writes.
     ///   - thumbCache: Shared thumbnail image cache.
+    ///   - externalAppTracker: Shared tracker resolving the target external application for pasting.
     public init(
         store: ClipJetStore,
         pasteService: PasteService,
         watcher: PasteboardWatcher,
-        thumbCache: ImageThumbCache
+        thumbCache: ImageThumbCache,
+        externalAppTracker: ExternalAppTracker? = nil
     ) {
         self.store = store
         self.pasteService = pasteService
         self.watcher = watcher
         self.thumbCache = thumbCache
+        self.externalAppTracker = externalAppTracker ?? ExternalAppTracker()
         self.settings = store.settings()
 
         let initialDims = Theme.cardDimensions(for: self.settings.cardSize)
@@ -2468,10 +2479,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     /// Displays the shelf anchored to the preferred screen (via `preferredScreenProvider` or the screen under the mouse),
     /// auto-resetting stale non-history tabs or context-window mode after 60 seconds idle, and animating via GPU layer compositing.
     public func show() {
-        if let frontmost = NSWorkspace.shared.frontmostApplication,
-           frontmost.bundleIdentifier != Bundle.main.bundleIdentifier {
-            previousActiveApp = frontmost
-        }
+        externalAppTracker.recordFrontmostIfExternal()
 
         // Return to default History after >60s idle when left on another tab or in history context mode.
         if let hiddenAt = lastHiddenAt,
@@ -2657,7 +2665,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     ///   - plainTextOnly: When `true`, strips rich formatting and pastes plain text only.
     public func pasteItemFromPreview(_ item: ClipboardItem, plainTextOnly: Bool) {
         onRequestCloseQuickLook?()
-        let targetApp = previousActiveApp
+        let targetApp = externalAppTracker.resolveTargetApp()
         let directPaste = settings.directPasteEnabled
         let playSound = settings.soundEffectsEnabled
         hide(immediate: true)
@@ -2669,12 +2677,13 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             plainTextOnly: plainTextOnly,
             directPaste: directPaste,
             targetApp: targetApp,
-            playSound: playSound
-        ) { [weak self] outcome in
-            Task { @MainActor in
-                self?.reportPasteOutcome(outcome, plainText: plainTextOnly)
+            playSound: playSound,
+            completion: { [weak self] outcome in
+                Task { @MainActor in
+                    self?.reportPasteOutcome(outcome, plainText: plainTextOnly)
+                }
             }
-        }
+        )
     }
 
     /// Immediately commits any soft-deleted cards awaiting the 5-second undo window to persistent storage.
@@ -2702,6 +2711,11 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
         do {
             try store.deleteItems(ids: idsToDelete)
+            let latestSettings = store.settings()
+            updateStackBadge(
+                count: store.stackEntries().count,
+                isRecording: latestSettings.stackCaptureEnabled && !latestSettings.capturePaused
+            )
         } catch {
             // Re-sync visible shelf state if physical deletion failed so items do not remain ghost-hidden.
             if isVisible {
@@ -2950,7 +2964,10 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             }
         }
 
-        updateStackBadge(count: store.stackEntries().count, isRecording: settings.stackCaptureEnabled)
+        updateStackBadge(
+            count: store.stackEntries().count,
+            isRecording: settings.stackCaptureEnabled && !settings.capturePaused
+        )
         syncPinboardTabs(forceRebuild: true)
         syncAppPopup(forceRebuild: true)
         updateEmptyState()
@@ -3061,14 +3078,40 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         presentShelfToast(message: message, actionTitle: nil, duration: 1.6, isUndoToast: false, onAction: nil)
     }
 
+    /// Formats the undo-deletion toast message, explicitly calling out items that will also be removed from Paste Stack.
+    /// - Parameters:
+    ///   - deletedCount: Total number of clipboard items staged for deletion.
+    ///   - affectedStackItemCount: Count of those items currently queued in `paste_stack`.
+    /// - Returns: Localized toast message shown inside the shelf.
+    static func formatDeletionToastMessage(deletedCount: Int, affectedStackItemCount: Int) -> String {
+        if affectedStackItemCount > 0 {
+            if deletedCount == 1 {
+                return L10n.text(
+                    "Deleted (also removed from Paste Stack)",
+                    zh: "已删除（将同步移出粘贴队列）"
+                )
+            }
+            return L10n.text(
+                "Deleted \(deletedCount) items (\(affectedStackItemCount) removed from Paste Stack)",
+                zh: "已删除 \(deletedCount) 项（含 \(affectedStackItemCount) 项同步移出粘贴队列）"
+            )
+        }
+        return deletedCount == 1
+            ? L10n.text("Deleted", zh: "已删除")
+            : L10n.text("Deleted \(deletedCount) items", zh: "已删除 \(deletedCount) 项")
+    }
+
     /// Presents an interactive Undo toast inside the shelf for the active 5-second soft-delete batch.
     /// - Parameter remainingDuration: Remaining seconds before pending deletions commit physically.
     private func showUndoDeletionToast(remainingDuration: TimeInterval) {
         guard isVisible, !pendingDeletionOrderedIDs.isEmpty else { return }
         let count = pendingDeletionOrderedIDs.count
-        let message = count == 1
-            ? L10n.text("Deleted", zh: "已删除")
-            : L10n.text("Deleted \(count) items", zh: "已删除 \(count) 项")
+        let stackedItemIDs = Set(store.stackEntries().map(\.itemID))
+        let affectedStackCount = pendingDeletionOrderedIDs.filter { stackedItemIDs.contains($0) }.count
+        let message = Self.formatDeletionToastMessage(
+            deletedCount: count,
+            affectedStackItemCount: affectedStackCount
+        )
         let undoTitle = L10n.text("Undo (⌘Z)", zh: "撤销 (⌘Z)")
         presentShelfToast(
             message: message,
@@ -4343,7 +4386,11 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
     }
 
-    private func moveSelection(to newIndex: Int, extending: Bool) {
+    /// Updates the Shelf's active card index and optionally extends multi-selection from the anchor index.
+    /// - Parameters:
+    ///   - newIndex: Target card index in the current displayed list.
+    ///   - extending: When `true`, selects the contiguous range between `selectionAnchorIndex` and `newIndex`.
+    func moveSelection(to newIndex: Int, extending: Bool) {
         guard !items.isEmpty else { return }
         let clamped = min(max(newIndex, 0), items.count - 1)
         activeIndex = clamped
@@ -4392,7 +4439,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         let targets = orderedSelectedItems()
         guard !targets.isEmpty else { return }
 
-        let targetApp = previousActiveApp
+        let targetApp = externalAppTracker.resolveTargetApp()
         let directPaste = settings.directPasteEnabled
         let playSound = settings.soundEffectsEnabled
         // Order out synchronously before reactivating targetApp so ClipJet never eats the synthetic Cmd+V.
@@ -4406,12 +4453,13 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
                 plainTextOnly: plainTextOnly,
                 directPaste: directPaste,
                 targetApp: targetApp,
-                playSound: playSound
-            ) { [weak self] outcome in
-                Task { @MainActor in
-                    self?.reportPasteOutcome(outcome, plainText: plainTextOnly)
+                playSound: playSound,
+                completion: { [weak self] outcome in
+                    Task { @MainActor in
+                        self?.reportPasteOutcome(outcome, plainText: plainTextOnly)
+                    }
                 }
-            }
+            )
         } else {
             let payloads = targets.compactMap { store.materialize(itemID: $0.id) }
             guard !payloads.isEmpty else { return }
@@ -4420,12 +4468,13 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
                 separator: "\n",
                 directPaste: directPaste,
                 targetApp: targetApp,
-                playSound: playSound
-            ) { [weak self] outcome in
-                Task { @MainActor in
-                    self?.reportPasteOutcome(outcome, plainText: true)
+                playSound: playSound,
+                completion: { [weak self] outcome in
+                    Task { @MainActor in
+                        self?.reportPasteOutcome(outcome, plainText: true)
+                    }
                 }
-            }
+            )
         }
     }
 
@@ -4458,6 +4507,8 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             }
         case .copiedOnlyDisabled:
             onToast?(plainText ? L10n.text("Copied as plain text", zh: "已复制为纯文本") : L10n.text("Copied", zh: "已复制"))
+        case .copiedOnlyNoTargetApp:
+            onToast?(L10n.text("Copied — switch to target app and press ⌘V", zh: "已复制 — 请切到目标应用后手动按 ⌘V"))
         case .emptyPayload:
             onToast?(L10n.text("Item has no pasteable content", zh: "该条目没有可粘贴的内容"))
         }
@@ -4524,17 +4575,95 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         return true
     }
 
-    private func handleDropItemsToStack(_ ids: [Int64]) -> Bool {
+    /// Formats the toast message shown after adding one or more items into the Paste Stack,
+    /// always surfacing the updated total queue count.
+    /// - Parameters:
+    ///   - addedCount: Number of items just added in this action.
+    ///   - totalCount: Updated total number of items now queued in the Paste Stack.
+    /// - Returns: Localized confirmation string including total queue depth.
+    static func formatAddedToStackToast(addedCount: Int, totalCount: Int) -> String {
+        let clampedTotal = max(0, totalCount)
+        if addedCount <= 1 {
+            return L10n.text(
+                "Added to Paste Stack (\(clampedTotal) total)",
+                zh: "已加入粘贴队列（当前共 \(clampedTotal) 项）"
+            )
+        }
+        return L10n.text(
+            "Added \(addedCount) items to Paste Stack (\(clampedTotal) total)",
+            zh: "已将 \(addedCount) 项加入粘贴队列（当前共 \(clampedTotal) 项）"
+        )
+    }
+
+    /// Sorts clipboard items into chronological copy order (oldest first: `lastCopiedAt ASC`, tie-broken by `id ASC`)
+    /// so multi-selected items from the newest-first Shelf enter a FIFO Paste Stack in natural `A -> B -> C` order.
+    /// - Parameter items: Selected items in Shelf display order (newest first).
+    /// - Returns: Items sorted from oldest copy to newest copy.
+    static func orderedForStackEnqueue(_ items: [ClipboardItem]) -> [ClipboardItem] {
+        guard items.count > 1 else { return items }
+        return items.sorted { lhs, rhs in
+            if lhs.lastCopiedAt != rhs.lastCopiedAt {
+                return lhs.lastCopiedAt < rhs.lastCopiedAt
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    /// Resolves dragged item identifiers from the store and orders them chronologically (oldest first:
+    /// `lastCopiedAt ASC`, tie-broken by `id ASC`) so multi-card drags enter a FIFO Paste Stack in copy order.
+    /// Any ID not found in `lookup` falls back to reversed input order after resolvable items.
+    /// - Parameters:
+    ///   - ids: Dragged item identifiers (typically newest-first from Shelf selection).
+    ///   - lookup: Store lookup returning the `ClipboardItem` for a given ID.
+    /// - Returns: Item IDs sorted oldest-to-newest for stack enqueueing.
+    static func orderedItemIDsForStackEnqueue(
+        _ ids: [Int64],
+        lookup: (Int64) -> ClipboardItem?
+    ) -> [Int64] {
+        guard ids.count > 1 else { return ids }
+        let indexed = ids.enumerated().map { (index: $0.offset, id: $0.element, item: lookup($0.element)) }
+        return indexed.sorted { lhs, rhs in
+            switch (lhs.item, rhs.item) {
+            case let (lItem?, rItem?):
+                if lItem.lastCopiedAt != rItem.lastCopiedAt {
+                    return lItem.lastCopiedAt < rItem.lastCopiedAt
+                }
+                if lItem.id != rItem.id {
+                    return lItem.id < rItem.id
+                }
+                // Fall back to reversing Shelf's newest-first display order when timestamps and IDs match.
+                return lhs.index > rhs.index
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            case (.none, .none):
+                return lhs.index > rhs.index
+            }
+        }.map(\.id)
+    }
+
+    /// Enqueues dragged item identifiers into the Paste Stack in chronological copy order (oldest first)
+    /// and updates the Shelf badge and confirmation toast with the latest queue total.
+    /// - Parameter ids: Dragged clipboard item row identifiers.
+    /// - Returns: `true` if all items were pushed to the stack successfully.
+    @discardableResult
+    func handleDropItemsToStack(_ ids: [Int64]) -> Bool {
         guard !ids.isEmpty else { return false }
+        let orderedIDs = Self.orderedItemIDsForStackEnqueue(ids) { [store] itemID in
+            store.item(id: itemID)
+        }
         do {
-            for id in ids {
+            for id in orderedIDs {
                 _ = try store.pushToStack(itemID: id)
             }
-            updateStackBadge(count: store.stackEntries().count, isRecording: store.settings().stackCaptureEnabled)
-            let message = ids.count == 1
-                ? L10n.text("Added to Paste Stack", zh: "已加入粘贴队列")
-                : L10n.text("Added \(ids.count) items to Paste Stack", zh: "已将 \(ids.count) 项加入粘贴队列")
-            showToast(message)
+            let totalCount = store.stackEntries().count
+            let latestSettings = store.settings()
+            updateStackBadge(
+                count: totalCount,
+                isRecording: latestSettings.stackCaptureEnabled && !latestSettings.capturePaused
+            )
+            showToast(Self.formatAddedToStackToast(addedCount: orderedIDs.count, totalCount: totalCount))
             return true
         } catch {
             showToast(L10n.text("Stack update failed: \(error.localizedDescription)", zh: "队列更新失败：\(error.localizedDescription)"))
@@ -4675,15 +4804,22 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         showToast(message)
     }
 
-    private func addSelectedToStack() {
-        let targets = orderedSelectedItems()
+    /// Pushes currently selected Shelf cards into the Paste Stack in chronological copy order (oldest first)
+    /// and shows a toast reporting the updated total stack count.
+    func addSelectedToStack() {
+        let targets = Self.orderedForStackEnqueue(orderedSelectedItems())
         guard !targets.isEmpty else { return }
         do {
             for item in targets {
                 _ = try store.pushToStack(itemID: item.id)
             }
-            updateStackBadge(count: store.stackEntries().count, isRecording: store.settings().stackCaptureEnabled)
-            showToast(targets.count == 1 ? L10n.text("Added to Paste Stack", zh: "已加入粘贴队列") : L10n.text("Added \(targets.count) items to Paste Stack", zh: "已将 \(targets.count) 项加入粘贴队列"))
+            let totalCount = store.stackEntries().count
+            let latestSettings = store.settings()
+            updateStackBadge(
+                count: totalCount,
+                isRecording: latestSettings.stackCaptureEnabled && !latestSettings.capturePaused
+            )
+            showToast(Self.formatAddedToStackToast(addedCount: targets.count, totalCount: totalCount))
         } catch {
             showToast(L10n.text("Stack update failed: \(error.localizedDescription)", zh: "队列更新失败：\(error.localizedDescription)"))
         }
@@ -5530,7 +5666,40 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
     }
 
-    /// Closes the shelf when a mouse-down lands outside `panel.frame` and outside any active popover, menu, or modal alert.
+    /// Evaluates whether a mouse-down outside the shelf should dismiss the panel,
+    /// honoring active popovers, menus, modal alerts, and exempted auxiliary windows (such as Paste Stack).
+    /// - Parameters:
+    ///   - screenPoint: Click position in global screen coordinates.
+    ///   - localWindow: Target `NSWindow` for in-process clicks, or `nil` for global outside-app clicks.
+    /// - Returns: `true` if the shelf should hide in response to this click; `false` if exempted.
+    func shouldDismissForOutsideClick(at screenPoint: NSPoint, localWindow: NSWindow?) -> Bool {
+        if panel.frame.contains(screenPoint) {
+            return false
+        }
+
+        if shouldIgnoreOutsideClick?(screenPoint, localWindow) == true {
+            return false
+        }
+
+        if let popover = activePopover, popover.isShown,
+           let popoverWindow = popover.contentViewController?.view.window,
+           popoverWindow.frame.contains(screenPoint) {
+            return false
+        }
+
+        if let localWindow {
+            if localWindow === panel
+                || localWindow === activePopover?.contentViewController?.view.window
+                || localWindow.level.rawValue >= NSWindow.Level.popUpMenu.rawValue
+                || (localWindow.isVisible && localWindow.canBecomeKey) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// Closes the shelf when a mouse-down lands outside `panel.frame` and outside any active popover, menu, modal alert, or exempted window.
     /// - Parameters:
     ///   - screenPoint: Click position in global screen coordinates.
     ///   - localWindow: Target `NSWindow` for in-process clicks, or `nil` for global outside-app clicks.
@@ -5539,23 +5708,8 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         guard activeMenuDepth == 0, NSApp.modalWindow == nil else { return }
         if RunLoop.current.currentMode == .eventTracking { return }
 
-        if panel.frame.contains(screenPoint) {
+        guard shouldDismissForOutsideClick(at: screenPoint, localWindow: localWindow) else {
             return
-        }
-
-        if let popover = activePopover, popover.isShown,
-           let popoverWindow = popover.contentViewController?.view.window,
-           popoverWindow.frame.contains(screenPoint) {
-            return
-        }
-
-        if let localWindow {
-            if localWindow === panel
-                || localWindow === activePopover?.contentViewController?.view.window
-                || localWindow.level.rawValue >= NSWindow.Level.popUpMenu.rawValue
-                || (localWindow.isVisible && localWindow.canBecomeKey) {
-                return
-            }
         }
 
         hide()

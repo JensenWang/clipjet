@@ -272,9 +272,13 @@ public final class ClipJetStore: @unchecked Sendable {
         guard let item = database.fetchItem(id: itemID) else { return nil }
 
         let plainText: String?
-        if let textHash = item.textBlobHash,
-           let data = blobStore.readBlob(hash: textHash, fileExtension: "txt") {
-            plainText = String(data: data, encoding: .utf8)
+        if let textHash = item.textBlobHash {
+            // Avoid silently returning a truncated 64 KB inline search prefix when the full text blob is missing on disk.
+            if let data = blobStore.readBlob(hash: textHash, fileExtension: "txt") {
+                plainText = String(data: data, encoding: .utf8)
+            } else {
+                plainText = nil
+            }
         } else {
             plainText = database.fetchFullText(itemID: itemID)
         }
@@ -490,22 +494,38 @@ public final class ClipJetStore: @unchecked Sendable {
 
     // MARK: - Paste Stack
 
-    /// Returns queued Paste Stack entries in execution order.
+    /// Returns queued Paste Stack entries in active execution order (index 0 is always the next item to paste).
+    /// - Returns: Entries ordered by `sort_order ASC` in FIFO mode or `sort_order DESC` in LIFO mode.
     public func stackEntries() -> [PasteStackEntry] {
-        database.fetchStackEntries()
+        database.fetchStackEntries(lifo: settings().stackLIFO)
     }
 
-    /// Enqueues an item at the end of the Paste Stack.
+    /// Enqueues an item into the Paste Stack (tail in FIFO mode, top/next in LIFO mode).
+    /// - Parameter itemID: Clipboard item row identifier to enqueue.
+    /// - Returns: Newly persisted `PasteStackEntry`.
     public func pushToStack(itemID: Int64) throws -> PasteStackEntry {
         let entry = try database.pushToStack(itemID: itemID)
         notifyChange()
         return entry
     }
 
-    /// Reorders Paste Stack entries matching `orderedEntryIDs`.
+    /// Persists a user-visible execution order where index 0 is the next entry to paste under the active FIFO/LIFO mode.
+    /// - Parameter orderedEntryIDs: Entry IDs ordered from top (next to paste) to bottom.
     public func reorderStack(orderedEntryIDs: [Int64]) throws {
-        try database.reorderStack(orderedEntryIDs: orderedEntryIDs)
+        // In LIFO mode, `sort_order DESC` selects the next item, so index 0 must receive the highest `sort_order`.
+        let persistedOrder = settings().stackLIFO ? Array(orderedEntryIDs.reversed()) : orderedEntryIDs
+        try database.reorderStack(orderedEntryIDs: persistedOrder)
         notifyChange()
+    }
+
+    /// Inspects and materializes the next Paste Stack entry according to `settings.stackLIFO` without removing it.
+    /// - Returns: Tuple of `(entry, payload)` for the next queued entry, or `nil` when the queue is empty.
+    public func peekNextStackEntry() -> (entry: PasteStackEntry, payload: MaterializedPayload?)? {
+        let lifo = settings().stackLIFO
+        guard let entry = database.peekNextStackEntry(lifo: lifo) else {
+            return nil
+        }
+        return (entry: entry, payload: materialize(itemID: entry.itemID))
     }
 
     /// Pops and materializes the next Paste Stack entry according to `settings.stackLIFO`.
@@ -519,10 +539,28 @@ public final class ClipJetStore: @unchecked Sendable {
         return materialize(itemID: popped.itemID)
     }
 
-    /// Removes a specific entry from the Paste Stack.
-    public func removeStackEntry(entryID: Int64) throws {
-        try database.removeStackEntry(entryID: entryID)
-        notifyChange()
+    /// Removes a specific Paste Stack entry by its exact entry ID and notifies listeners when a row was deleted.
+    /// - Parameter entryID: Unique `paste_stack.id` identifier to remove.
+    /// - Returns: `true` if the entry was present and removed; `false` if it was already absent.
+    @discardableResult
+    public func removeStackEntry(entryID: Int64) throws -> Bool {
+        let removed = try database.removeStackEntry(entryID: entryID)
+        if removed {
+            notifyChange()
+        }
+        return removed
+    }
+
+    /// Removes multiple specific Paste Stack entries atomically while leaving all other queued entries intact.
+    /// - Parameter entryIDs: Queue entry identifiers to remove.
+    /// - Returns: Number of entries actually deleted.
+    @discardableResult
+    public func removeStackEntries(entryIDs: [Int64]) throws -> Int {
+        let removed = try database.removeStackEntries(entryIDs: entryIDs)
+        if removed > 0 {
+            notifyChange()
+        }
+        return removed
     }
 
     /// Empties the Paste Stack queue.

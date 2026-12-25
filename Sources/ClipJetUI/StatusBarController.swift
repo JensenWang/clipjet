@@ -23,9 +23,18 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         onboardingController.isVisible
     }
 
+    // Internal test accessors exposing coordinated controllers and menu state without leaking raw AppKit controls.
+    var hotkeyManagerForTesting: HotkeyManager { hotkeyManager }
+    var statusMenuForTesting: NSMenu { menu }
+    var settingsControllerForTesting: SettingsWindowController { settingsController }
+    var stackControllerForTesting: PasteStackController { stackController }
+    var shelfControllerForTesting: ShelfPanelController { shelfController }
+    var statusBarTitle: String { statusItem?.button?.attributedTitle.string ?? "" }
+
     private let store: ClipJetStore
     private let watcher: PasteboardWatcher
     private let pasteService: PasteService
+    private let externalAppTracker = ExternalAppTracker()
     private let hotkeyManager: HotkeyManager
     private let thumbCache: ImageThumbCache
     private let shelfController: ShelfPanelController
@@ -36,6 +45,12 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private var settingsController: SettingsWindowController!
     private var onboardingController: OnboardingWindowController!
 
+    /// Tracks which UI surface initiated the active Quick Look preview so dismiss, step, and paste callbacks route back cleanly.
+    private enum QuickLookSource {
+        case shelf
+        case stack
+    }
+
     private var statusItem: NSStatusItem?
     private let menu = NSMenu()
     private var refreshWorkItem: DispatchWorkItem?
@@ -43,9 +58,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private var pruneTimer: Timer?
     private var isStarted = false
     private var hasPromptedAccessibilityThisSession = false
+    private var quickLookSource: QuickLookSource = .shelf
     private var lastRegisteredHotkeys: (shelf: HotkeyChord, stack: HotkeyChord, pasteNext: HotkeyChord)?
-    private var lastExternalAppPID: pid_t?
-    nonisolated(unsafe) private var appActivateObserver: NSObjectProtocol?
 
     /// Wires up ClipJet's menu bar coordinator and all secondary UI controllers.
     /// - Parameters:
@@ -56,24 +70,31 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         self.presentOnboardingOnFirstLaunch = presentOnboardingOnFirstLaunch
         // Resolve display language before building any secondary panels or status UI.
         L10n.setLanguage(store.settings().language)
-        self.watcher = PasteboardWatcher {
+        let watcherInstance = PasteboardWatcher {
             store.settings()
         }
-        self.pasteService = PasteService(watcher: watcher)
+        self.watcher = watcherInstance
+        self.pasteService = PasteService(watcher: watcherInstance)
         self.hotkeyManager = HotkeyManager()
         self.thumbCache = ImageThumbCache(blobStore: store.blobStore, countLimit: 256)
         self.shelfController = ShelfPanelController(
             store: store,
             pasteService: pasteService,
-            watcher: watcher,
-            thumbCache: thumbCache
+            watcher: watcherInstance,
+            thumbCache: thumbCache,
+            externalAppTracker: externalAppTracker
         )
-        self.stackController = PasteStackController(store: store, pasteService: pasteService)
+        self.stackController = PasteStackController(
+            store: store,
+            pasteService: pasteService,
+            externalAppTracker: externalAppTracker,
+            flushPasteboardPoll: { [weak watcherInstance] in
+                watcherInstance?.pollNow()
+            }
+        )
         self.quickLookController = QuickLookController(store: store, watcher: watcher)
 
         super.init()
-
-        captureFrontmostExternalAppPID()
 
         self.settingsController = SettingsWindowController(
             store: store,
@@ -110,10 +131,17 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         self.menu.delegate = self
     }
 
-    deinit {
-        if let observer = appActivateObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+    /// Resets transient Paste Stack recording state on application startup so recording never stays
+    /// silently enabled across restarts or overnight sessions.
+    /// - Parameter store: Store whose persisted `stackCaptureEnabled` flag should be reset if `true`.
+    /// - Returns: `true` if `stackCaptureEnabled` was `true` and reset to `false`; `false` if already off.
+    @discardableResult
+    static func resetSessionRecordingStateIfNeeded(in store: ClipJetStore) -> Bool {
+        guard store.settings().stackCaptureEnabled else { return false }
+        store.updateSettings { settings in
+            settings.stackCaptureEnabled = false
         }
+        return true
     }
 
     /// Starts menu bar presentation, clipboard watching, global hotkeys, relaunch listener, and background pruning.
@@ -121,11 +149,15 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         guard !isStarted else { return }
         isStarted = true
 
+        // Recording mode is session-scoped: reset any stale ON flag persisted before relaunch.
+        Self.resetSessionRecordingStateIfNeeded(in: store)
+
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.menu = menu
         statusItem = item
 
-        installWorkspaceActivationObserver()
+        externalAppTracker.start()
+        externalAppTracker.recordFrontmostIfExternal()
         wireCallbacks()
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -186,20 +218,23 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             name: Self.relaunchNotificationName,
             object: nil
         )
-        if let observer = appActivateObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
-            appActivateObserver = nil
-        }
+        externalAppTracker.stop()
 
         store.onChange = nil
         watcher.onCapture = nil
         watcher.onOversizedImageSkipped = nil
         hotkeyManager.onTrigger = nil
         stackController.onStackStateChanged = nil
+        stackController.onHUDNotification = nil
+        stackController.onRequestQuickLook = nil
+        stackController.onRequestCloseQuickLook = nil
+        stackController.onWillPaste = nil
+        stackController.flushPasteboardPoll = nil
         quickLookController.onDismiss = nil
         quickLookController.onPasteItem = nil
         quickLookController.onStepSelection = nil
         shelfController.onRequestCloseQuickLook = nil
+        shelfController.shouldIgnoreOutsideClick = nil
         shelfController.preferredScreenProvider = nil
 
         watcher.stop()
@@ -264,6 +299,41 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         stackItem.target = self
         menu.addItem(stackItem)
 
+        let recordingItem: NSMenuItem
+        if settings.stackCaptureEnabled {
+            let recordingTitle: String
+            let tint: NSColor
+            if settings.capturePaused {
+                recordingTitle = L10n.text(
+                    "● Recording: Paused (Click to Stop)",
+                    zh: "● 录制模式：已暂停（点击停止）"
+                )
+                tint = .systemOrange
+            } else {
+                recordingTitle = L10n.text(
+                    "● Recording: ON (Click to Stop)",
+                    zh: "● 录制模式：开启（点击停止）"
+                )
+                tint = .systemRed
+            }
+            recordingItem = NSMenuItem(title: recordingTitle, action: #selector(handleToggleStackRecording), keyEquivalent: "")
+            recordingItem.attributedTitle = NSAttributedString(
+                string: recordingTitle,
+                attributes: [
+                    .foregroundColor: tint,
+                    .font: NSFont.menuFont(ofSize: 0)
+                ]
+            )
+        } else {
+            recordingItem = NSMenuItem(
+                title: L10n.text("Start Paste Stack Recording", zh: "开启粘贴队列录制模式"),
+                action: #selector(handleToggleStackRecording),
+                keyEquivalent: ""
+            )
+        }
+        recordingItem.target = self
+        menu.addItem(recordingItem)
+
         let pasteNextItem = NSMenuItem(
             title: L10n.text("Paste Next from Stack (\(settings.stackPasteNextHotkey.displayString))", zh: "粘贴队列下一项 (\(settings.stackPasteNextHotkey.displayString))"),
             action: #selector(handlePasteNextFromStack),
@@ -272,6 +342,14 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         pasteNextItem.target = self
         pasteNextItem.isEnabled = (stackCount > 0)
         menu.addItem(pasteNextItem)
+
+        let clearStackTitle = stackCount > 0
+            ? L10n.text("Clear Paste Stack (\(stackCount))", zh: "清空粘贴队列 (\(stackCount))")
+            : L10n.text("Clear Paste Stack", zh: "清空粘贴队列")
+        let clearStackItem = NSMenuItem(title: clearStackTitle, action: #selector(handleClearPasteStack), keyEquivalent: "")
+        clearStackItem.target = self
+        clearStackItem.isEnabled = (stackCount > 0)
+        menu.addItem(clearStackItem)
 
         menu.addItem(.separator())
 
@@ -329,7 +407,11 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func wireCallbacks() {
         shelfController.onRequestOpenStack = { [weak self] in
-            self?.stackController.show()
+            self?.stackController.toggle()
+        }
+        shelfController.shouldIgnoreOutsideClick = { [weak self] screenPoint, localWindow in
+            guard let self else { return false }
+            return self.stackController.ownsWindowOrContainsPoint(screenPoint: screenPoint, window: localWindow)
         }
         shelfController.onRequestOpenSettings = { [weak self] in
             // Hide the elevated shelf first so the normal-level Settings window is never occluded underneath it.
@@ -338,6 +420,7 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         }
         shelfController.onRequestQuickLook = { [weak self] item in
             guard let self else { return }
+            self.quickLookSource = .shelf
             let shelfFrame = self.shelfController.isVisible ? self.shelfController.panelFrame : nil
             self.quickLookController.preview(
                 item: item,
@@ -346,19 +429,38 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
             )
         }
         shelfController.onRequestCloseQuickLook = { [weak self] in
-            self?.quickLookController.close()
+            guard let self, self.quickLookSource == .shelf else { return }
+            self.quickLookController.close()
         }
         shelfController.preferredScreenProvider = { [weak self] in
             self?.resolvePreferredShelfScreen()
         }
         quickLookController.onDismiss = { [weak self] in
-            self?.shelfController.restoreKeyFocusAfterPreview()
+            guard let self else { return }
+            switch self.quickLookSource {
+            case .shelf:
+                self.shelfController.restoreKeyFocusAfterPreview()
+            case .stack:
+                self.stackController.restoreKeyFocusAfterPreview()
+            }
         }
         quickLookController.onPasteItem = { [weak self] item, plainTextOnly in
-            self?.shelfController.pasteItemFromPreview(item, plainTextOnly: plainTextOnly)
+            guard let self else { return }
+            switch self.quickLookSource {
+            case .shelf:
+                self.shelfController.pasteItemFromPreview(item, plainTextOnly: plainTextOnly)
+            case .stack:
+                self.stackController.pasteItemFromPreview(item, plainTextOnly: plainTextOnly)
+            }
         }
         quickLookController.onStepSelection = { [weak self] delta in
-            self?.shelfController.stepSelectionForPreview(delta: delta)
+            guard let self else { return nil }
+            switch self.quickLookSource {
+            case .shelf:
+                return self.shelfController.stepSelectionForPreview(delta: delta)
+            case .stack:
+                return self.stackController.stepSelectionForPreview(delta: delta)
+            }
         }
         shelfController.onToast = { [weak self] message in
             self?.toastController.show(message: message, style: .info)
@@ -366,17 +468,42 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         shelfController.onAccessibilityRequired = { [weak self] in
             self?.handleAccessibilityRequiredForPaste()
         }
-        stackController.onToast = { [weak self] message in
-            self?.toastController.show(message: message, style: .info)
+        stackController.onHUDNotification = { [weak self] message, style in
+            self?.toastController.show(message: message, style: style)
         }
         stackController.onAccessibilityRequired = { [weak self] in
             self?.handleAccessibilityRequiredForPaste()
         }
+        stackController.onRequestQuickLook = { [weak self] item in
+            guard let self else { return }
+            self.quickLookSource = .stack
+            let shelfFrame = self.shelfController.isVisible ? self.shelfController.panelFrame : nil
+            self.quickLookController.preview(
+                item: item,
+                avoidingShelfFrame: shelfFrame,
+                targetScreen: self.stackController.panelScreen ?? self.shelfController.panelScreen
+            )
+        }
+        stackController.onRequestCloseQuickLook = { [weak self] in
+            guard let self, self.quickLookSource == .stack else { return }
+            self.quickLookController.close()
+        }
+        stackController.onWillPaste = { [weak self] in
+            guard let self else { return }
+            // Hide a visible Shelf immediately before Paste Stack pastes so Shelf cannot retain key focus and swallow ⌘V.
+            if self.shelfController.isVisible {
+                self.shelfController.hide(immediate: true)
+            }
+        }
+        stackController.flushPasteboardPoll = { [weak self] in
+            self?.watcher.pollNow()
+        }
         stackController.onStackStateChanged = { [weak self] count, isRecording in
             guard let self else { return }
-            self.shelfController.updateStackBadge(count: count, isRecording: isRecording)
+            let paused = self.store.settings().capturePaused
+            self.shelfController.updateStackBadge(count: count, isRecording: isRecording && !paused)
             self.updateStatusIcon(
-                paused: self.store.settings().capturePaused,
+                paused: paused,
                 stackCount: count,
                 isRecordingStack: isRecording
             )
@@ -582,15 +709,18 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         )
     }
 
-    /// Builds the menu-bar status icon image, overlaying a restrained top-right red recording dot
-    /// when Paste Stack recording mode is active.
+    /// Builds the menu-bar status icon image, overlaying a crisp top-right red recording dot
+    /// strictly when Paste Stack recording is active (`isRecordingStack && !paused`).
+    /// Draws the base glyph using dynamic `.labelColor` inside the drawing handler so both light
+    /// and dark macOS menu bars render with proper contrast.
     /// - Parameters:
     ///   - paused: Whether clipboard capture is currently paused.
     ///   - isRecordingStack: Whether Paste Stack automatic recording is enabled.
-    /// - Returns: Template image when idle, or appearance-aware composite image with red dot while recording.
-    public static func makeStatusIconImage(paused: Bool, isRecordingStack: Bool) -> NSImage? {
+    /// - Returns: Template image when idle or paused, or appearance-aware composite image with red dot while actively recording.
+    static func makeStatusIconImage(paused: Bool, isRecordingStack: Bool) -> NSImage? {
         let symbolName = paused ? "doc.on.clipboard" : "doc.on.clipboard.fill"
-        guard isRecordingStack else {
+        let isActivelyRecording = isRecordingStack && !paused
+        guard isActivelyRecording else {
             let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "ClipJet")
                 ?? NSImage(systemSymbolName: "paperclip", accessibilityDescription: "ClipJet")
             image?.isTemplate = true
@@ -620,13 +750,21 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
                 }
             }
 
-            let dotSize: CGFloat = 5.5
+            let dotSize: CGFloat = 6.0
+            // Keep a 1.0pt inset so the 1.0pt outer halo fits completely within the 22x18 canvas without clipping.
             let dotRect = NSRect(
                 x: rect.maxX - dotSize - 1.0,
                 y: rect.maxY - dotSize - 1.0,
                 width: dotSize,
                 height: dotSize
             )
+            // Subtle halo ensures the red recording dot pops cleanly against both light and dark menu bars.
+            let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight])
+                .map { $0 == .darkAqua || $0 == .vibrantDark } ?? false
+            let haloColor = (isDark ? NSColor.black : NSColor.white).withAlphaComponent(0.65)
+            haloColor.setFill()
+            NSBezierPath(ovalIn: dotRect.insetBy(dx: -1.0, dy: -1.0)).fill()
+
             NSColor.systemRed.setFill()
             NSBezierPath(ovalIn: dotRect).fill()
             return true
@@ -641,13 +779,20 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     ///   - stackCount: Number of items currently queued in the Paste Stack.
     ///   - isRecordingStack: Whether Paste Stack recording mode is active.
     /// - Returns: Localized status bar tooltip string.
-    public static func statusTooltip(paused: Bool, stackCount: Int, isRecordingStack: Bool) -> String {
+    static func statusTooltip(paused: Bool, stackCount: Int, isRecordingStack: Bool) -> String {
         var parts: [String] = []
-        if paused {
-            parts.append(L10n.text("Capture Paused", zh: "已暂停监听"))
-        }
         let clampedCount = max(0, stackCount)
-        if isRecordingStack {
+
+        if paused {
+            if isRecordingStack {
+                parts.append(L10n.text("Capture Paused (Recording On)", zh: "已暂停监听（录制开关已开启）"))
+            } else {
+                parts.append(L10n.text("Capture Paused", zh: "已暂停监听"))
+            }
+            if clampedCount > 0 {
+                parts.append(L10n.text("Paste Stack · \(clampedCount) queued", zh: "粘贴队列 · \(clampedCount) 项"))
+            }
+        } else if isRecordingStack {
             if clampedCount > 0 {
                 parts.append(L10n.text("Recording Stack · \(clampedCount) queued", zh: "队列录制中 · \(clampedCount) 项"))
             } else {
@@ -660,29 +805,6 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         guard !parts.isEmpty else { return "ClipJet" }
         let joined = parts.joined(separator: " · ")
         return L10n.text("ClipJet (\(joined))", zh: "ClipJet（\(joined)）")
-    }
-
-    private func installWorkspaceActivationObserver() {
-        guard appActivateObserver == nil else { return }
-        appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            let activated = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            let pid = activated?.processIdentifier
-            Task { @MainActor [weak self] in
-                guard let self, let pid, pid != ProcessInfo.processInfo.processIdentifier else { return }
-                self.lastExternalAppPID = pid
-            }
-        }
-    }
-
-    private func captureFrontmostExternalAppPID() {
-        if let front = NSWorkspace.shared.frontmostApplication,
-           front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            lastExternalAppPID = front.processIdentifier
-        }
     }
 
     /// Resolves the target screen for opening the shelf based on `settings.shelfScreenMode`.
@@ -708,16 +830,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return nil }
 
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let targetPID: pid_t?
-        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID {
-            lastExternalAppPID = front.processIdentifier
-            targetPID = front.processIdentifier
-        } else {
-            targetPID = lastExternalAppPID
-        }
-
-        guard let targetPID,
+        externalAppTracker.recordFrontmostIfExternal()
+        guard let targetPID = externalAppTracker.lastExternalAppPID,
               let windowList = CGWindowListCopyWindowInfo(
                 [.optionOnScreenOnly, .excludeDesktopElements],
                 kCGNullWindowID
@@ -757,7 +871,8 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
     private func syncStackIndicators(settings: AppSettings? = nil) {
         let resolvedSettings = settings ?? store.settings()
         let state = stackController.currentStackState()
-        shelfController.updateStackBadge(count: state.count, isRecording: state.isRecording)
+        let activelyRecording = state.isRecording && !resolvedSettings.capturePaused
+        shelfController.updateStackBadge(count: state.count, isRecording: activelyRecording)
         updateStatusIcon(
             paused: resolvedSettings.capturePaused,
             stackCount: state.count,
@@ -767,7 +882,22 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func updateStatusIcon(paused: Bool, stackCount: Int, isRecordingStack: Bool) {
         guard let button = statusItem?.button else { return }
+        let isActivelyRecording = isRecordingStack && !paused
         button.image = Self.makeStatusIconImage(paused: paused, isRecordingStack: isRecordingStack)
+        if isActivelyRecording && stackCount > 0 {
+            button.imagePosition = .imageLeading
+            button.attributedTitle = NSAttributedString(
+                string: " \(stackCount)",
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+                    .foregroundColor: NSColor.labelColor
+                ]
+            )
+        } else {
+            button.attributedTitle = NSAttributedString()
+            button.title = ""
+            button.imagePosition = .imageOnly
+        }
         button.alphaValue = paused ? 0.45 : 1.0
         button.toolTip = Self.statusTooltip(
             paused: paused,
@@ -803,15 +933,33 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         stackController.toggle()
     }
 
+    /// Toggles Paste Stack recording mode from the status bar menu, flushing pending pasteboard changes
+    /// before stopping recording and syncing status icons and Shelf badges immediately.
+    @objc func handleToggleStackRecording() {
+        let currentlyEnabled = store.settings().stackCaptureEnabled
+        stackController.setRecordingEnabled(!currentlyEnabled)
+        syncStackIndicators()
+    }
+
     @objc private func handlePasteNextFromStack() {
         stackController.pasteNext()
     }
 
+    /// Clears all entries currently queued in the Paste Stack from the status bar menu
+    /// without removing original clipboard history items.
+    @objc func handleClearPasteStack() {
+        guard !store.stackEntries().isEmpty else { return }
+        try? store.clearStack()
+        stackController.notifyExternalStoreChange()
+        syncStackIndicators()
+    }
+
     @objc private func handleToggleCapturePaused() {
-        store.updateSettings { settings in
+        let updated = store.updateSettings { settings in
             settings.capturePaused.toggle()
         }
-        syncStackIndicators()
+        stackController.applySettings(updated)
+        syncStackIndicators(settings: updated)
     }
 
     /// Surfaces actionable feedback when direct paste falls back to clipboard-only due to missing Accessibility access.
@@ -845,7 +993,10 @@ public final class StatusBarController: NSObject, NSMenuDelegate {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = L10n.text("Clear Unpinned History?", zh: "确认清空未固定的历史记录？")
-        alert.informativeText = L10n.text("All unpinned clipboard history items will be removed permanently. Pinboard items will be kept.", zh: "所有未加入分类（Pinboard）的历史记录将被永久删除，已固定内容会保留。")
+        alert.informativeText = L10n.text(
+            "All unpinned clipboard history items will be removed permanently. Pinboard items and items queued in Paste Stack will be kept.",
+            zh: "所有未加入分类（Pinboard）的历史记录将被永久删除，已固定内容与粘贴队列中的条目会保留。"
+        )
         alert.addButton(withTitle: L10n.text("Clear History", zh: "清空历史"))
         alert.addButton(withTitle: L10n.text("Cancel", zh: "取消"))
 

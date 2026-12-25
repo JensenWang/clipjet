@@ -630,8 +630,8 @@ public final class SQLiteDatabase: @unchecked Sendable {
         return hadAssets
     }
 
-    /// Clears history rows, optionally keeping items that belong to any pinboard.
-    /// - Parameter includePinned: When `true`, deletes all items including pinned ones.
+    /// Clears history rows, optionally keeping items that belong to any pinboard or active Paste Stack queue.
+    /// - Parameter includePinned: When `true`, deletes all items including pinned and queued ones.
     public func clearHistory(includePinned: Bool) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -641,16 +641,17 @@ public final class SQLiteDatabase: @unchecked Sendable {
         } else {
             try execLocked("""
                 DELETE FROM items
-                WHERE id NOT IN (SELECT item_id FROM pinboard_items);
+                WHERE id NOT IN (SELECT item_id FROM pinboard_items)
+                  AND id NOT IN (SELECT item_id FROM paste_stack);
             """)
         }
     }
 
-    /// Prunes unpinned items older than `cutoff` and enforces `maxHistoryCount` on unpinned rows.
-    /// Items belonging to any pinboard are never deleted.
+    /// Prunes unpinned, non-queued items older than `cutoff` and enforces `maxHistoryCount` on eligible rows.
+    /// Items belonging to any pinboard or still queued in `paste_stack` are never deleted.
     /// - Parameters:
-    ///   - cutoff: Optional lower timestamp bound; unpinned rows older than this are removed.
-    ///   - maxHistoryCount: Maximum total history count retained for unpinned rows when `> 0`.
+    ///   - cutoff: Optional lower timestamp bound; eligible rows older than this are removed.
+    ///   - maxHistoryCount: Maximum total history count retained for eligible rows when `> 0`.
     /// - Returns: Number of rows deleted.
     public func pruneExpiredItems(olderThan cutoff: Date?, maxHistoryCount: Int) throws -> Int {
         lock.lock()
@@ -662,7 +663,8 @@ public final class SQLiteDatabase: @unchecked Sendable {
                 let stmt = try prepareLocked("""
                     DELETE FROM items
                     WHERE last_copied_at < ?
-                      AND id NOT IN (SELECT item_id FROM pinboard_items);
+                      AND id NOT IN (SELECT item_id FROM pinboard_items)
+                      AND id NOT IN (SELECT item_id FROM paste_stack);
                 """)
                 defer { sqlite3_finalize(stmt) }
                 sqlite3_bind_double(stmt, 1, cutoff.timeIntervalSince1970)
@@ -676,6 +678,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
                     WHERE id IN (
                         SELECT id FROM items
                         WHERE id NOT IN (SELECT item_id FROM pinboard_items)
+                          AND id NOT IN (SELECT item_id FROM paste_stack)
                         ORDER BY last_copied_at DESC, id DESC
                         LIMIT -1 OFFSET ?
                     );
@@ -965,12 +968,16 @@ public final class SQLiteDatabase: @unchecked Sendable {
 
     // MARK: - Paste Stack
 
-    /// Returns all entries currently queued in the Paste Stack ordered by `sort_order ASC, id ASC`.
-    public func fetchStackEntries() -> [PasteStackEntry] {
+    /// Returns all entries currently queued in the Paste Stack ordered in execution order.
+    /// - Parameter lifo: When `false` (default), orders oldest-first (`sort_order ASC, id ASC`);
+    ///   when `true`, orders newest-first (`sort_order DESC, id DESC`) so index 0 is always the next entry to paste.
+    /// - Returns: Hydrated Paste Stack entries ordered from next-to-paste to last.
+    public func fetchStackEntries(lifo: Bool = false) -> [PasteStackEntry] {
         lock.lock()
         defer { lock.unlock() }
 
-        let stmt = try? prepareLocked("SELECT id, item_id, sort_order, added_at FROM paste_stack ORDER BY sort_order ASC, id ASC;")
+        let direction = lifo ? "DESC" : "ASC"
+        let stmt = try? prepareLocked("SELECT id, item_id, sort_order, added_at FROM paste_stack ORDER BY sort_order \(direction), id \(direction);")
         guard let stmt else { return [] }
         defer { sqlite3_finalize(stmt) }
 
@@ -1004,6 +1011,37 @@ public final class SQLiteDatabase: @unchecked Sendable {
             copy.item = itemsByID[entry.itemID]
             return copy
         }
+    }
+
+    /// Returns the next Paste Stack entry according to `lifo` without removing it from the database.
+    /// - Parameter lifo: `true` to inspect the top LIFO entry (`sort_order DESC`); `false` for FIFO (`sort_order ASC`).
+    /// - Returns: Next entry with hydrated item metadata, or `nil` when the queue is empty.
+    public func peekNextStackEntry(lifo: Bool) -> PasteStackEntry? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let direction = lifo ? "DESC" : "ASC"
+        let sql = """
+        SELECT id, item_id, sort_order, added_at
+        FROM paste_stack
+        ORDER BY sort_order \(direction), id \(direction)
+        LIMIT 1;
+        """
+        guard let stmt = try? prepareLocked(sql) else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+
+        let entryID = sqlite3_column_int64(stmt, 0)
+        let itemID = sqlite3_column_int64(stmt, 1)
+        let sortOrder = Int(sqlite3_column_int64(stmt, 2))
+        let addedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+        return PasteStackEntry(
+            id: entryID,
+            itemID: itemID,
+            sortOrder: sortOrder,
+            addedAt: addedAt,
+            item: fetchItemLocked(id: itemID)
+        )
     }
 
     /// Appends an item to the tail of the Paste Stack queue.
@@ -1084,14 +1122,43 @@ public final class SQLiteDatabase: @unchecked Sendable {
         return popped
     }
 
-    /// Removes a single entry from the Paste Stack queue.
-    public func removeStackEntry(entryID: Int64) throws {
+    /// Removes a specific Paste Stack entry by its exact row ID.
+    /// - Parameter entryID: Unique `paste_stack.id` row identifier to delete from the queue.
+    /// - Returns: `true` if a matching row existed and was deleted; `false` if it was already absent.
+    @discardableResult
+    public func removeStackEntry(entryID: Int64) throws -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let stmt = try prepareLocked("DELETE FROM paste_stack WHERE id = ?;")
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int64(stmt, 1, entryID)
         try stepDoneLocked(stmt)
+        return sqlite3_changes(db) > 0
+    }
+
+    /// Removes multiple specific entries from the Paste Stack inside a single transaction.
+    /// - Parameter entryIDs: Paste Stack entry row identifiers to delete (non-matching entries stay queued).
+    /// - Returns: Total number of queue rows removed.
+    @discardableResult
+    public func removeStackEntries(entryIDs: [Int64]) throws -> Int {
+        guard !entryIDs.isEmpty else { return 0 }
+        lock.lock()
+        defer { lock.unlock() }
+
+        var removed = 0
+        try inTransactionLocked {
+            for chunk in entryIDs.chunked(into: 400) {
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let stmt = try prepareLocked("DELETE FROM paste_stack WHERE id IN (\(placeholders));")
+                defer { sqlite3_finalize(stmt) }
+                for (offset, entryID) in chunk.enumerated() {
+                    sqlite3_bind_int64(stmt, Int32(offset + 1), entryID)
+                }
+                try stepDoneLocked(stmt)
+                removed += Int(sqlite3_changes(db))
+            }
+        }
+        return removed
     }
 
     /// Removes all entries from the Paste Stack queue.
