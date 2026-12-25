@@ -481,6 +481,20 @@ public enum ShelfEdge: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// Strategy selecting which display hosts the shelf panel when summoned.
+public enum ShelfScreenMode: String, Codable, CaseIterable, Sendable {
+    case mouse
+    case focusedWindow
+
+    /// Human-readable display label.
+    public var displayName: String {
+        switch self {
+        case .mouse: return "Mouse Screen"
+        case .focusedWindow: return "Focused Window"
+        }
+    }
+}
+
 /// Visual card density preset for the shelf strip.
 public enum CardSizePreset: String, Codable, CaseIterable, Sendable {
     case compact
@@ -531,7 +545,7 @@ public struct HotkeyChord: Codable, Equatable, Sendable {
 
     // Standard Carbon modifier bits repeated here so ClipJetCore stays free of Carbon imports.
     public static let defaultShelf = HotkeyChord(keyCode: 9, carbonModifiers: 0x0100 | 0x0200, displayString: "⌘⇧V")
-    public static let defaultStackToggle = HotkeyChord(keyCode: 8, carbonModifiers: 0x0100 | 0x0200, displayString: "⌘⇧C")
+    public static let defaultStackToggle = HotkeyChord(keyCode: 8, carbonModifiers: 0x0100 | 0x0200 | 0x0800, displayString: "⌘⌥⇧C")
     public static let defaultStackPasteNext = HotkeyChord(keyCode: 9, carbonModifiers: 0x0100 | 0x0800, displayString: "⌘⌥V")
 }
 
@@ -564,6 +578,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var retentionPolicy: RetentionPolicy
     public var maxHistoryCount: Int
     public var shelfEdge: ShelfEdge
+    /// Display selection strategy used when positioning the shelf panel.
+    public var shelfScreenMode: ShelfScreenMode = .mouse
     public var cardSize: CardSizePreset
     public var appearanceMode: AppearanceMode
     public var language: AppLanguage
@@ -588,6 +604,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         retentionPolicy: RetentionPolicy = .oneMonth,
         maxHistoryCount: Int = 50_000,
         shelfEdge: ShelfEdge = .bottom,
+        shelfScreenMode: ShelfScreenMode = .mouse,
         cardSize: CardSizePreset = .normal,
         appearanceMode: AppearanceMode = .system,
         language: AppLanguage = .system,
@@ -610,6 +627,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.retentionPolicy = retentionPolicy
         self.maxHistoryCount = maxHistoryCount
         self.shelfEdge = shelfEdge
+        self.shelfScreenMode = shelfScreenMode
         self.cardSize = cardSize
         self.appearanceMode = appearanceMode
         self.language = language
@@ -637,6 +655,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.retentionPolicy = try c.decodeIfPresent(RetentionPolicy.self, forKey: .retentionPolicy) ?? defaults.retentionPolicy
         self.maxHistoryCount = try c.decodeIfPresent(Int.self, forKey: .maxHistoryCount) ?? defaults.maxHistoryCount
         self.shelfEdge = try c.decodeIfPresent(ShelfEdge.self, forKey: .shelfEdge) ?? defaults.shelfEdge
+        self.shelfScreenMode = try c.decodeIfPresent(ShelfScreenMode.self, forKey: .shelfScreenMode) ?? defaults.shelfScreenMode
         self.cardSize = try c.decodeIfPresent(CardSizePreset.self, forKey: .cardSize) ?? defaults.cardSize
         self.appearanceMode = try c.decodeIfPresent(AppearanceMode.self, forKey: .appearanceMode) ?? defaults.appearanceMode
         self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? defaults.language

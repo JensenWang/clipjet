@@ -14,6 +14,8 @@ public final class ClipJetStore: @unchecked Sendable {
     public let storageDirectory: URL
     /// Content-addressed store for images, rich text, oversized text blobs, and PNG thumbnails.
     public let blobStore: BlobStore
+    /// `true` when `settings.json` did not yet exist before this store initialized (brand-new install).
+    public let isFirstLaunch: Bool
 
     /// Optional callback invoked whenever stored items, pinboards, stack entries, or settings change.
     public var onChange: (@Sendable () -> Void)? {
@@ -31,6 +33,10 @@ public final class ClipJetStore: @unchecked Sendable {
 
     let database: SQLiteDatabase
 
+    /// Maximum number of unmatched oversized HotIndex overflow entries to probe in SQLite by rowid
+    /// before falling back directly to full SQLite FTS5/LIKE search.
+    private static let maxHotOverflowProbeCount = 256
+
     private let hotIndex: HotIndex
     private let hotIndexCapacity: Int
     private let asynchronousPersistence: Bool
@@ -40,7 +46,6 @@ public final class ClipJetStore: @unchecked Sendable {
     private var _onChange: (@Sendable () -> Void)?
     private var currentSettings: AppSettings
     private var cachedTotalCount: Int
-    private var cachedHasTruncatedText: Bool
     private var cachedPinboards: [Pinboard]?
     private var pinboardsCacheVersion: UInt64 = 0
     private var cachedSourceApps: (limit: Int, facets: [SourceAppFacet])?
@@ -60,6 +65,8 @@ public final class ClipJetStore: @unchecked Sendable {
         self.hotIndexCapacity = max(1, hotIndexCapacity)
         self.asynchronousPersistence = asynchronousPersistence
         self.settingsURL = storageDirectory.appendingPathComponent("settings.json", isDirectory: false)
+        let settingsExisted = FileManager.default.fileExists(atPath: self.settingsURL.path)
+        self.isFirstLaunch = !settingsExisted
 
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         self.blobStore = try BlobStore(rootURL: storageDirectory)
@@ -67,12 +74,20 @@ public final class ClipJetStore: @unchecked Sendable {
         self.database = try SQLiteDatabase(url: storageDirectory.appendingPathComponent("clipjet.sqlite", isDirectory: false))
         self.hotIndex = HotIndex(capacity: self.hotIndexCapacity)
 
-        let hydrationItems = database.fetchHydrationItems(limit: self.hotIndexCapacity)
-        hotIndex.replaceAll(hydrationItems)
+        let totalCount = database.countItems()
+        let hydrationEntries = database.fetchHydrationEntries(
+            limit: self.hotIndexCapacity,
+            maxSearchBytes: HotIndex.maxEntrySearchBytes
+        )
+        hotIndex.replaceAll(hydrationEntries, totalDBCount: totalCount)
         hotIndex.setAllPinnedLoaded(true)
 
-        self.cachedTotalCount = database.countItems()
-        self.cachedHasTruncatedText = database.hasItemsExceedingPreview()
+        self.cachedTotalCount = totalCount
+
+        // Persist default settings once on first launch so subsequent launches observe `isFirstLaunch == false`.
+        if !settingsExisted {
+            persistSettings(self.currentSettings)
+        }
     }
 
     /// Classifies, deduplicates, persists, and indexes a newly captured payload.
@@ -156,15 +171,12 @@ public final class ClipJetStore: @unchecked Sendable {
             pinboardIDs: []
         )
 
-        let upserted = try database.upsertItem(candidate, fullText: fullText, imageExtension: imageExt)
+        let upserted = try database.upsertItemWithSearchLower(candidate, fullText: fullText, imageExtension: imageExt)
         let storedItem = upserted.item
 
         stateLock.lock()
         if !upserted.wasDuplicate {
             cachedTotalCount += 1
-        }
-        if storedItem.charCount > storedItem.preview.count {
-            cachedHasTruncatedText = true
         }
         // New items or duplicate metadata merges can change source-app facet counts; pinboards are unaffected by capture.
         cachedSourceApps = nil
@@ -172,7 +184,7 @@ public final class ClipJetStore: @unchecked Sendable {
         let shouldAppendStack = appendToStackIfEnabled && currentSettings.stackCaptureEnabled
         stateLock.unlock()
 
-        hotIndex.upsertTop(storedItem)
+        hotIndex.upsertTop(storedItem, searchLower: upserted.searchLower)
 
         if shouldAppendStack {
             _ = try? database.pushToStack(itemID: storedItem.id)
@@ -207,21 +219,43 @@ public final class ClipJetStore: @unchecked Sendable {
         backgroundQueue.sync {}
     }
 
-    /// Executes a query against `HotIndex` when guaranteed exact, otherwise falling through to SQLite FTS5/LIKE.
+    /// Executes a query against `HotIndex` whenever resident memory guarantees exact SQLite parity
+    /// (complete resident universe, pinned-only views, or hot-head hits filling `offset + limit`),
+    /// probing SQLite only for unmatched oversized overflow items or falling back to SQLite FTS5/LIKE.
     /// - Parameter query: Structured query combining text and facet filters.
     /// - Returns: Matching clipboard items ordered by recency.
     public func search(_ query: SearchQuery) -> [ClipboardItem] {
+        guard query.limit > 0, query.offset >= 0 else { return [] }
+
         stateLock.lock()
         let totalCount = cachedTotalCount
-        let hasTruncated = cachedHasTruncatedText
         stateLock.unlock()
 
-        let hasText = query.text.contains { !$0.isWhitespace }
-        // Fall through to SQLite whenever full text extends past the compact preview stored in HotIndex.
-        if hotIndex.canFullySatisfy(query, totalDBCount: totalCount) && (!hasText || !hasTruncated) {
-            return hotIndex.search(query)
+        // Capture a single reference timestamp so HotIndex and any SQLite overflow probe agree on date bounds.
+        let now = Date()
+        switch hotIndex.searchWithOverflow(query, totalDBCount: totalCount, now: now) {
+        case .exact(let items):
+            return items
+        case .needsOverflowCheck(let hotMatches, let overflowIDs):
+            guard overflowIDs.count <= Self.maxHotOverflowProbeCount else {
+                return database.search(query, now: now)
+            }
+            let (needed, didOverflow) = query.offset.addingReportingOverflow(query.limit)
+            guard !didOverflow else {
+                return database.search(query, now: now)
+            }
+            var probeQuery = query
+            probeQuery.offset = 0
+            probeQuery.limit = needed
+            let overflowMatches = database.search(probeQuery, restrictedToItemIDs: overflowIDs, now: now)
+            if overflowMatches.isEmpty {
+                return Self.paginate(hotMatches, offset: query.offset, limit: query.limit)
+            }
+            let merged = Self.mergeByRecency(hotMatches, overflowMatches)
+            return Self.paginate(merged, offset: query.offset, limit: query.limit)
+        case .fallbackToDatabase:
+            return database.search(query, now: now)
         }
-        return database.search(query)
     }
 
     /// Fetches a single clipboard item by ID.
@@ -306,7 +340,7 @@ public final class ClipJetStore: @unchecked Sendable {
             newTextBlobHash = try blobStore.writeBlob(Data(newText.utf8), fileExtension: "txt")
         }
 
-        let updated = try database.updateItemText(
+        let updatedResult = try database.updateItemTextWithSearchLower(
             itemID: itemID,
             newContentHash: newHash,
             newType: classified.type,
@@ -318,10 +352,9 @@ public final class ClipJetStore: @unchecked Sendable {
             newByteSize: Int64((classified.normalizedText ?? newText).utf8.count)
         )
 
-        hotIndex.update(updated)
-        refreshHasTruncatedText()
+        hotIndex.update(updatedResult.item, searchLower: updatedResult.searchLower)
         notifyChange()
-        return updated
+        return updatedResult.item
     }
 
     /// Assigns or clears a custom display title for an item.
@@ -330,10 +363,10 @@ public final class ClipJetStore: @unchecked Sendable {
     ///   - title: New display title, or `nil`/whitespace to clear.
     /// - Returns: Updated `ClipboardItem`.
     public func renameItem(itemID: Int64, title: String?) throws -> ClipboardItem {
-        let updated = try database.updateItemTitle(itemID: itemID, title: title)
-        hotIndex.update(updated)
+        let updatedResult = try database.updateItemTitleWithSearchLower(itemID: itemID, title: title)
+        hotIndex.update(updatedResult.item, searchLower: updatedResult.searchLower)
         notifyChange()
-        return updated
+        return updatedResult.item
     }
 
     /// Deletes the specified items and collects unreferenced blobs when any deleted row had assets.
@@ -434,8 +467,9 @@ public final class ClipJetStore: @unchecked Sendable {
     public func addItems(_ itemIDs: [Int64], toPinboard pinboardID: Int64) throws {
         try database.addItems(itemIDs, toPinboard: pinboardID)
         if !itemIDs.isEmpty {
-            for refreshed in database.fetchItems(ids: itemIDs) {
-                hotIndex.upsertTop(refreshed)
+            let refreshed = database.fetchItemsWithSearchLower(ids: itemIDs, maxSearchBytes: HotIndex.maxEntrySearchBytes)
+            for entry in refreshed {
+                hotIndex.upsertTop(entry.item, searchLower: entry.searchLower, hasUnindexedTail: entry.hasUnindexedTail)
             }
             invalidatePinboardsCache()
         }
@@ -925,24 +959,65 @@ public final class ClipJetStore: @unchecked Sendable {
         }
         stateLock.unlock()
 
+        let total = database.countItems()
         if rehydrateIndex {
-            let hydrated = database.fetchHydrationItems(limit: hotIndexCapacity)
-            hotIndex.replaceAll(hydrated)
+            let hydrated = database.fetchHydrationEntries(
+                limit: hotIndexCapacity,
+                maxSearchBytes: HotIndex.maxEntrySearchBytes
+            )
+            hotIndex.replaceAll(hydrated, totalDBCount: total)
             hotIndex.setAllPinnedLoaded(true)
         }
-        let total = database.countItems()
-        let truncated = database.hasItemsExceedingPreview()
         stateLock.lock()
         cachedTotalCount = total
-        cachedHasTruncatedText = truncated
         stateLock.unlock()
     }
 
-    private func refreshHasTruncatedText() {
-        let truncated = database.hasItemsExceedingPreview()
-        stateLock.lock()
-        cachedHasTruncatedText = truncated
-        stateLock.unlock()
+    /// Merges two descending-recency sorted item arrays without duplicates.
+    private static func mergeByRecency(_ lhs: [ClipboardItem], _ rhs: [ClipboardItem]) -> [ClipboardItem] {
+        var result: [ClipboardItem] = []
+        result.reserveCapacity(lhs.count + rhs.count)
+        var seen = Set<Int64>()
+        seen.reserveCapacity(lhs.count + rhs.count)
+
+        var i = 0
+        var j = 0
+        while i < lhs.count && j < rhs.count {
+            let left = lhs[i]
+            let right = rhs[j]
+            let pickLeft: Bool
+            let leftTime = left.lastCopiedAt.timeIntervalSince1970
+            let rightTime = right.lastCopiedAt.timeIntervalSince1970
+            if leftTime != rightTime {
+                pickLeft = leftTime > rightTime
+            } else {
+                pickLeft = left.id >= right.id
+            }
+
+            if pickLeft {
+                if seen.insert(left.id).inserted { result.append(left) }
+                i += 1
+            } else {
+                if seen.insert(right.id).inserted { result.append(right) }
+                j += 1
+            }
+        }
+        while i < lhs.count {
+            if seen.insert(lhs[i].id).inserted { result.append(lhs[i]) }
+            i += 1
+        }
+        while j < rhs.count {
+            if seen.insert(rhs[j].id).inserted { result.append(rhs[j]) }
+            j += 1
+        }
+        return result
+    }
+
+    /// Applies `(offset, limit)` pagination to an ordered item slice.
+    private static func paginate(_ items: [ClipboardItem], offset: Int, limit: Int) -> [ClipboardItem] {
+        guard limit > 0, offset >= 0, offset < items.count else { return [] }
+        let end = min(offset + limit, items.count)
+        return Array(items[offset..<end])
     }
 
     private func notifyChange() {

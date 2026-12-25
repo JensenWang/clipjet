@@ -50,13 +50,26 @@ private final class ClipJetAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 guard let lockFD = acquireSingleInstanceLock() else {
-    fputs("ClipJet is already running.\n", stderr)
+    // Notify the already-running instance to summon its clipboard shelf before exiting.
+    DistributedNotificationCenter.default().postNotificationName(
+        StatusBarController.relaunchNotificationName,
+        object: nil,
+        userInfo: nil,
+        deliverImmediately: true
+    )
+    // Allow a brief RunLoop slice so distnoted receives the IPC payload cleanly prior to process termination.
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.12))
+    fputs("ClipJet is already running; summoned active instance.\n", stderr)
     exit(0)
 }
 
 let app = NSApplication.shared
 // Run as a menu-bar accessory app without a Dock icon or persistent app menu bar.
 app.setActivationPolicy(.accessory)
+// Install standard Edit/File responder-chain shortcuts (⌘A/⌘C/⌘V/⌘X/⌘Z/⌘W) for all text inputs and windows.
+MainActor.assumeIsolated {
+    StandardMainMenu.install(on: app)
+}
 
 let store: ClipJetStore
 do {

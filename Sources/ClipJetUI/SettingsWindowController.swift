@@ -8,11 +8,50 @@ import UniformTypeIdentifiers
 /// privacy exclusions, local storage maintenance, backups, and shortcuts/about details.
 @MainActor
 public final class SettingsWindowController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
+    /// Validation outcome returned before persisting a newly recorded global shortcut.
+    public enum HotkeyValidationResult: Equatable, Sendable {
+        /// Shortcut chord is unique across ClipJet's global shortcuts and does not collide with reserved system keys.
+        case valid
+        /// Shortcut chord duplicates another ClipJet global shortcut action.
+        case duplicate(existingAction: HotkeyAction)
+        /// Shortcut chord matches a high-risk macOS system or standard editing shortcut.
+        case reservedSystemShortcut
+    }
+
     private enum HotkeyTarget {
         case shelf
         case stack
         case stackPasteNext
+
+        var action: HotkeyAction {
+            switch self {
+            case .shelf: return .toggleShelf
+            case .stack: return .toggleStack
+            case .stackPasteNext: return .pasteNextStack
+            }
+        }
     }
+
+    /// Exact-match high-risk macOS system and standard editing shortcuts blocked from global binding.
+    /// Combinations carrying additional modifiers (such as ⌘⇧V, ⌘⌥V, or ⌘⌥⇧C) remain allowed.
+    private static let reservedSystemChords: [(keyCode: UInt32, carbonModifiers: UInt32)] = {
+        let cmd: UInt32 = 0x0100
+        let cmdShift: UInt32 = 0x0100 | 0x0200
+        return [
+            (8, cmd),      // ⌘C
+            (9, cmd),      // ⌘V
+            (7, cmd),      // ⌘X
+            (0, cmd),      // ⌘A
+            (6, cmd),      // ⌘Z
+            (6, cmdShift), // ⌘⇧Z
+            (12, cmd),     // ⌘Q
+            (13, cmd),     // ⌘W
+            (4, cmd),      // ⌘H
+            (46, cmd),     // ⌘M
+            (48, cmd),     // ⌘Tab
+            (49, cmd)      // ⌘Space
+        ]
+    }()
 
     private static let maxHistoryOptions: [(titleEN: String, titleZH: String, value: Int)] = [
         ("5,000", "5,000", 5_000),
@@ -28,18 +67,36 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
     private let hotkeyManager: HotkeyManager
     private let onSettingsChanged: (AppSettings) -> Void
 
+    /// Optional hook invoked right before clearing unpinned history (e.g. to flush pending soft deletions).
+    public var onBeforeClearHistory: (() -> Void)?
+    /// Optional hook invoked when shortcut recording temporarily unregisters global hotkeys.
+    public var onHotkeysSuspended: (() -> Void)?
+    /// Optional hook invoked when recording is cancelled to restore global hotkeys through the coordinator.
+    public var onRestoreHotkeys: (() -> [HotkeyAction: Bool])?
+
+    /// Latest per-action global hotkey registration status (`false` indicates a system/app conflict).
+    public private(set) var hotkeyRegistrationStatus: [HotkeyAction: Bool]
+    /// Whether a background storage maintenance or backup operation is currently running.
+    public private(set) var isMaintenanceRunning = false
+
     private let window: NSWindow
     private let tabView = NSTabView()
 
     private var settings: AppSettings
     private var recordingTarget: HotkeyTarget?
     private var keyMonitor: Any?
+    private var hotkeyStatusUpdatedDuringCommit = false
+    private var hotkeyValidationError: (chord: HotkeyChord, result: HotkeyValidationResult)?
 
     // General controls
     private let languagePopup = NSPopUpButton()
     private let shelfHotkeyButton = NSButton(title: "", target: nil, action: nil)
     private let stackHotkeyButton = NSButton(title: "", target: nil, action: nil)
     private let stackPasteNextHotkeyButton = NSButton(title: "", target: nil, action: nil)
+    private let shelfConflictLabel = NSTextField(labelWithString: "")
+    private let stackConflictLabel = NSTextField(labelWithString: "")
+    private let stackPasteNextConflictLabel = NSTextField(labelWithString: "")
+    private let hotkeyValidationErrorLabel = NSTextField(wrappingLabelWithString: "")
     private let directPasteCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let accessibilityDot = NSView()
     private let accessibilityLabel = NSTextField(labelWithString: "")
@@ -52,6 +109,7 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
 
     // Appearance controls
     private let edgeSegmented = NSSegmentedControl(labels: ["", ""], trackingMode: .selectOne, target: nil, action: nil)
+    private let screenModeSegmented = NSSegmentedControl(labels: ["", ""], trackingMode: .selectOne, target: nil, action: nil)
     private let cardSizeSegmented = NSSegmentedControl(labels: ["", "", ""], trackingMode: .selectOne, target: nil, action: nil)
     private let themeSegmented = NSSegmentedControl(labels: ["", "", ""], trackingMode: .selectOne, target: nil, action: nil)
     private let instantShowCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
@@ -72,6 +130,12 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
     private let statDBSize = NSTextField(labelWithString: "0 B")
     private let statBlobSize = NSTextField(labelWithString: "0 B")
     private let statThumbSize = NSTextField(labelWithString: "0 B")
+    private let pruneButton = NSButton(title: "", target: nil, action: nil)
+    private let vacuumButton = NSButton(title: "", target: nil, action: nil)
+    private let exportButton = NSButton(title: "", target: nil, action: nil)
+    private let importButton = NSButton(title: "", target: nil, action: nil)
+    private let clearButton = NSButton(title: "", target: nil, action: nil)
+    private let storageProgressIndicator = NSProgressIndicator()
     private let storageStatusLabel = NSTextField(labelWithString: "")
 
     // Shortcut cheat sheet labels synced with active hotkeys
@@ -83,16 +147,23 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
     /// - Parameters:
     ///   - store: Store holding persisted preferences, exclusions, and storage maintenance APIs.
     ///   - hotkeyManager: Manager used to suspend/re-register global shortcuts while recording.
+    ///   - hotkeyRegistrationStatus: Initial per-action registration results used to render conflict warnings.
     ///   - onSettingsChanged: Callback fired whenever a preference is updated.
-    public init(store: ClipJetStore, hotkeyManager: HotkeyManager, onSettingsChanged: @escaping (AppSettings) -> Void) {
+    public init(
+        store: ClipJetStore,
+        hotkeyManager: HotkeyManager,
+        hotkeyRegistrationStatus: [HotkeyAction: Bool] = [:],
+        onSettingsChanged: @escaping (AppSettings) -> Void
+    ) {
         self.store = store
         self.hotkeyManager = hotkeyManager
+        self.hotkeyRegistrationStatus = hotkeyRegistrationStatus
         self.onSettingsChanged = onSettingsChanged
         self.settings = store.settings()
         L10n.setLanguage(self.settings.language)
 
         self.window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 580, height: 520),
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 560),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -104,9 +175,40 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         syncAllControls()
     }
 
+    /// Validates a newly recorded global shortcut chord against ClipJet's other global shortcuts
+    /// and high-risk macOS system/editing shortcuts (exact modifier match only).
+    /// - Parameters:
+    ///   - chord: Candidate recorded shortcut chord.
+    ///   - action: Target global hotkey action being rebound.
+    ///   - settings: Current persisted settings providing the other two global shortcut chords.
+    /// - Returns: `.valid` when safe to persist, or a specific rejection reason.
+    public static func validateRecordedHotkey(
+        _ chord: HotkeyChord,
+        for action: HotkeyAction,
+        settings: AppSettings
+    ) -> HotkeyValidationResult {
+        if reservedSystemChords.contains(where: { $0.keyCode == chord.keyCode && $0.carbonModifiers == chord.carbonModifiers }) {
+            return .reservedSystemShortcut
+        }
+
+        let existing: [(HotkeyAction, HotkeyChord)] = [
+            (.toggleShelf, settings.shelfHotkey),
+            (.toggleStack, settings.stackHotkey),
+            (.pasteNextStack, settings.stackPasteNextHotkey)
+        ]
+        for (otherAction, otherChord) in existing where otherAction != action {
+            if otherChord.keyCode == chord.keyCode && otherChord.carbonModifiers == chord.carbonModifiers {
+                return .duplicate(existingAction: otherAction)
+            }
+        }
+
+        return .valid
+    }
+
     /// Shows the Settings window, activating the requested tab index.
     /// - Parameter selectedTab: Zero-based tab index (`0` General .. `4` Shortcuts & About).
     public func show(selectedTab: Int = 0) {
+        hotkeyValidationError = nil
         settings = store.settings()
         L10n.setLanguage(settings.language)
         rebuildTabs(preservingSelectedIndex: selectedTab)
@@ -141,10 +243,19 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         }
     }
 
+    /// Updates the per-shortcut conflict indicators on the General tab from fresh registration results.
+    /// - Parameter status: Dictionary mapping each `HotkeyAction` to whether registration succeeded.
+    public func updateHotkeyRegistrationStatus(_ status: [HotkeyAction: Bool]) {
+        hotkeyRegistrationStatus = status
+        hotkeyStatusUpdatedDuringCommit = true
+        syncHotkeyConflictIndicators()
+    }
+
     // MARK: - NSWindowDelegate
 
     /// Stops any active shortcut-recording monitor and restores global hotkeys when closing.
     public func windowWillClose(_ notification: Notification) {
+        hotkeyValidationError = nil
         stopRecordingHotkey(restoreRegistration: true)
     }
 
@@ -240,11 +351,16 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         configureHotkeyButton(stackHotkeyButton, action: #selector(handleRecordStackHotkey))
         configureHotkeyButton(stackPasteNextHotkeyButton, action: #selector(handleRecordStackPasteNextHotkey))
 
+        hotkeyValidationErrorLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        hotkeyValidationErrorLabel.textColor = .systemRed
+        hotkeyValidationErrorLabel.preferredMaxLayoutWidth = 490
+
         let hotkeyBox = makeSectionBox(title: L10n.text("Global Shortcuts", zh: "全局快捷键"), content: [
-            makeLabeledRow(L10n.text("Show / Hide Shelf", zh: "打开 / 收起面板"), shelfHotkeyButton),
-            makeLabeledRow(L10n.text("Toggle Paste Stack", zh: "切换粘贴队列"), stackHotkeyButton),
-            makeLabeledRow(L10n.text("Stack Paste Next", zh: "粘贴队列下一项"), stackPasteNextHotkeyButton),
-            makeLabeledRow("", resetButton)
+            makeHotkeyRow(L10n.text("Show / Hide Shelf", zh: "打开 / 收起面板"), shelfHotkeyButton, shelfConflictLabel),
+            makeHotkeyRow(L10n.text("Toggle Paste Stack", zh: "切换粘贴队列"), stackHotkeyButton, stackConflictLabel),
+            makeHotkeyRow(L10n.text("Stack Paste Next", zh: "粘贴队列下一项"), stackPasteNextHotkeyButton, stackPasteNextConflictLabel),
+            makeLabeledRow("", resetButton),
+            hotkeyValidationErrorLabel
         ])
 
         directPasteCheckbox.title = L10n.text("Direct Paste (simulate ⌘V into target app)", zh: "直接粘贴（向当前应用模拟 ⌘V）")
@@ -346,6 +462,11 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         edgeSegmented.target = self
         edgeSegmented.action = #selector(handleEdgeChanged)
 
+        screenModeSegmented.setLabel(L10n.label(for: .mouse), forSegment: 0)
+        screenModeSegmented.setLabel(L10n.label(for: .focusedWindow), forSegment: 1)
+        screenModeSegmented.target = self
+        screenModeSegmented.action = #selector(handleScreenModeChanged)
+
         cardSizeSegmented.setLabel(L10n.label(for: .compact), forSegment: 0)
         cardSizeSegmented.setLabel(L10n.label(for: .normal), forSegment: 1)
         cardSizeSegmented.setLabel(L10n.label(for: .large), forSegment: 2)
@@ -367,6 +488,11 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
             makeCaption(L10n.text(
                 "Anchors the horizontal shelf strip to the bottom or top of the active screen.",
                 zh: "将横向剪贴板面板停靠在当前屏幕底部或顶部。"
+            )),
+            makeLabeledRow(L10n.text("Display Screen", zh: "呼出屏幕"), screenModeSegmented),
+            makeCaption(L10n.text(
+                "Choose whether the shelf opens on the mouse display or the active window's display.",
+                zh: "选择呼出面板时优先跟随鼠标所在屏幕，或当前焦点窗口所在屏幕。"
             )),
             makeLabeledRow(L10n.text("Card Size", zh: "卡片尺寸"), cardSizeSegmented),
             makeCaption(L10n.text(
@@ -509,14 +635,29 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
 
         let statsBox = makeSectionBox(title: L10n.text("Local Storage Statistics", zh: "本地存储统计"), content: [statsGrid])
 
-        let pruneButton = NSButton(title: L10n.text("Prune Expired", zh: "清理过期项"), target: self, action: #selector(handlePruneClicked))
-        let vacuumButton = NSButton(title: L10n.text("Compact DB (VACUUM)", zh: "压缩数据库 (VACUUM)"), target: self, action: #selector(handleVacuumClicked))
-        let exportButton = NSButton(title: L10n.text("Export Backup (JSON)…", zh: "导出备份 (JSON)…"), target: self, action: #selector(handleExportBackupClicked))
-        let importButton = NSButton(title: L10n.text("Import Backup (JSON)…", zh: "导入备份 (JSON)…"), target: self, action: #selector(handleImportBackupClicked))
-        let clearButton = NSButton(title: L10n.text("Clear Unpinned History", zh: "清空未固定历史"), target: self, action: #selector(handleClearHistoryClicked))
+        pruneButton.title = L10n.text("Prune Expired", zh: "清理过期项")
+        pruneButton.target = self
+        pruneButton.action = #selector(handlePruneClicked)
+
+        vacuumButton.title = L10n.text("Compact DB (VACUUM)", zh: "压缩数据库 (VACUUM)")
+        vacuumButton.target = self
+        vacuumButton.action = #selector(handleVacuumClicked)
+
+        exportButton.title = L10n.text("Export Backup (JSON)…", zh: "导出备份 (JSON)…")
+        exportButton.target = self
+        exportButton.action = #selector(handleExportBackupClicked)
+
+        importButton.title = L10n.text("Import Backup (JSON)…", zh: "导入备份 (JSON)…")
+        importButton.target = self
+        importButton.action = #selector(handleImportBackupClicked)
+
+        clearButton.title = L10n.text("Clear Unpinned History", zh: "清空未固定历史")
+        clearButton.target = self
+        clearButton.action = #selector(handleClearHistoryClicked)
 
         for btn in [pruneButton, vacuumButton, exportButton, importButton, clearButton] {
             btn.bezelStyle = .rounded
+            btn.isEnabled = !isMaintenanceRunning
         }
         clearButton.contentTintColor = .systemRed
 
@@ -527,11 +668,27 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         let row3 = NSStackView(views: [clearButton, NSView()])
         row3.spacing = 8
 
+        storageProgressIndicator.style = .spinning
+        storageProgressIndicator.controlSize = .small
+        storageProgressIndicator.isDisplayedWhenStopped = false
+        storageProgressIndicator.setContentHuggingPriority(.required, for: .horizontal)
+        if isMaintenanceRunning {
+            storageProgressIndicator.startAnimation(nil)
+        } else {
+            storageProgressIndicator.stopAnimation(nil)
+        }
+
         storageStatusLabel.font = .systemFont(ofSize: 11.5)
         storageStatusLabel.textColor = .secondaryLabelColor
         storageStatusLabel.lineBreakMode = .byTruncatingTail
+        storageStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let actionsBox = makeSectionBox(title: L10n.text("Maintenance & Backups", zh: "维护与备份"), content: [row1, row2, row3, storageStatusLabel])
+        let statusRow = NSStackView(views: [storageProgressIndicator, storageStatusLabel, NSView()])
+        statusRow.orientation = .horizontal
+        statusRow.alignment = .centerY
+        statusRow.spacing = 6
+
+        let actionsBox = makeSectionBox(title: L10n.text("Maintenance & Backups", zh: "维护与备份"), content: [row1, row2, row3, statusRow])
 
         container.addArrangedSubview(policyBox)
         container.addArrangedSubview(statsBox)
@@ -557,18 +714,48 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
             [cheatShelfLabel, makeMutedLabel(L10n.text("Show / hide the clipboard shelf", zh: "打开 / 收起剪贴板面板"))],
             [cheatStackLabel, makeMutedLabel(L10n.text("Toggle the floating Paste Stack", zh: "打开 / 收起粘贴队列悬浮窗"))],
             [cheatStackPasteNextLabel, makeMutedLabel(L10n.text("Paste next item from Paste Stack", zh: "从粘贴队列弹出并粘贴下一项"))],
-            [makeKeycapLabel("← / →"), makeMutedLabel(L10n.text("Navigate cards inside the shelf", zh: "在面板中左右切换卡片"))],
-            [makeKeycapLabel("Enter / ⇧Enter"), makeMutedLabel(L10n.text("Paste item / paste as plain text", zh: "粘贴选中项 / 纯文本粘贴"))],
-            [makeKeycapLabel("Space"), makeMutedLabel(L10n.text("Open Quick Look preview", zh: "打开快速预览"))],
-            [makeKeycapLabel("⌘1 – ⌘9"), makeMutedLabel(L10n.text("Quick-paste visible card by index", zh: "快速粘贴第 1–9 张可见卡片"))],
             [makeKeycapLabel("⌘F"), makeMutedLabel(L10n.text("Focus Power Search input", zh: "聚焦搜索框"))],
-            [makeKeycapLabel("Esc"), makeMutedLabel(L10n.text("Dismiss shelf or preview", zh: "关闭面板或预览"))],
+            [makeKeycapLabel("↓ / Tab"), makeMutedLabel(L10n.text("Move focus from search to cards", zh: "从搜索框进入卡片区"))],
+            [makeKeycapLabel("← / →"), makeMutedLabel(L10n.text("Navigate cards inside the shelf", zh: "在面板中左右切换卡片"))],
+            [makeKeycapLabel("Shift + ← / →"), makeMutedLabel(L10n.text("Multi-select adjacent cards", zh: "多选相邻卡片"))],
+            [makeKeycapLabel("Enter / ⇧Enter"), makeMutedLabel(L10n.text("Paste item / paste as plain text", zh: "粘贴选中项 / 纯文本粘贴"))],
+            [makeKeycapLabel("⌘1 – ⌘9"), makeMutedLabel(L10n.text("Quick-paste visible card by index", zh: "快速粘贴第 1–9 张可见卡片"))],
+            [makeKeycapLabel("⌘C"), makeMutedLabel(L10n.text("Copy card without closing shelf", zh: "仅复制选中卡片（不关闭面板）"))],
+            [makeKeycapLabel("Space / ⌘Y"), makeMutedLabel(L10n.text("Open Quick Look preview", zh: "打开快速预览"))],
+            [makeKeycapLabel("⌘P"), makeMutedLabel(L10n.text("Pin / assign card to a pinboard", zh: "固定或加入分类标签"))],
+            [makeKeycapLabel("⌘⇧S"), makeMutedLabel(L10n.text("Add selected card(s) to Paste Stack", zh: "将选中卡片加入粘贴队列"))],
+            [makeKeycapLabel("⌘[ / ⌘]"), makeMutedLabel(L10n.text("Switch pinboard category tabs", zh: "切换分类标签"))],
+            [makeKeycapLabel("⌘Delete"), makeMutedLabel(L10n.text("Delete selected card(s)", zh: "删除选中卡片"))],
+            [makeKeycapLabel("⌘Z"), makeMutedLabel(L10n.text("Undo recent card deletion", zh: "撤销删除"))],
+            [makeKeycapLabel("Esc"), makeMutedLabel(L10n.text("Clear search/filter/selection or close", zh: "逐级清空搜索、筛选、多选或关闭"))],
             [makeKeycapLabel("⌘Q"), makeMutedLabel(L10n.text("Quit ClipJet", zh: "退出 ClipJet"))]
         ])
-        grid.rowSpacing = 6
+        grid.rowSpacing = 5
         grid.columnSpacing = 18
+        grid.translatesAutoresizingMaskIntoConstraints = false
 
-        let shortcutsBox = makeSectionBox(title: L10n.text("Keyboard Shortcuts", zh: "快捷键说明"), content: [grid])
+        // Wrap the expanded shortcut table in a flipped scroll view so top items appear first and never clip.
+        let documentView = FlippedShortcutsDocumentView()
+        documentView.translatesAutoresizingMaskIntoConstraints = false
+        documentView.addSubview(grid)
+        NSLayoutConstraint.activate([
+            grid.topAnchor.constraint(equalTo: documentView.topAnchor, constant: 2),
+            grid.leadingAnchor.constraint(equalTo: documentView.leadingAnchor, constant: 2),
+            grid.trailingAnchor.constraint(lessThanOrEqualTo: documentView.trailingAnchor, constant: -8),
+            grid.bottomAnchor.constraint(equalTo: documentView.bottomAnchor, constant: -2)
+        ])
+
+        let shortcutsScrollView = NSScrollView()
+        shortcutsScrollView.documentView = documentView
+        shortcutsScrollView.hasVerticalScroller = true
+        shortcutsScrollView.autohidesScrollers = true
+        shortcutsScrollView.drawsBackground = false
+        shortcutsScrollView.borderType = .noBorder
+        shortcutsScrollView.translatesAutoresizingMaskIntoConstraints = false
+        shortcutsScrollView.heightAnchor.constraint(equalToConstant: 244).isActive = true
+        documentView.widthAnchor.constraint(equalTo: shortcutsScrollView.contentView.widthAnchor).isActive = true
+
+        let shortcutsBox = makeSectionBox(title: L10n.text("Keyboard Shortcuts", zh: "快捷键说明"), content: [shortcutsScrollView])
 
         let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
         let appIconImage = NSApp.applicationIconImage
@@ -648,6 +835,7 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         pollValueLabel.stringValue = "\(settings.pollIntervalMilliseconds) ms"
 
         edgeSegmented.selectedSegment = (settings.shelfEdge == .top) ? 1 : 0
+        screenModeSegmented.selectedSegment = (settings.shelfScreenMode == .focusedWindow) ? 1 : 0
         switch settings.cardSize {
         case .compact: cardSizeSegmented.selectedSegment = 0
         case .normal: cardSizeSegmented.selectedSegment = 1
@@ -677,6 +865,85 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         cheatShelfLabel.stringValue = settings.shelfHotkey.displayString
         cheatStackLabel.stringValue = settings.stackHotkey.displayString
         cheatStackPasteNextLabel.stringValue = settings.stackPasteNextHotkey.displayString
+        setMaintenanceButtonsEnabled(!isMaintenanceRunning)
+        syncHotkeyConflictIndicators()
+        syncHotkeyValidationError()
+    }
+
+    /// Updates the inline error banner beneath the global shortcut recorders when a recorded chord is rejected.
+    private func syncHotkeyValidationError() {
+        guard let (chord, result) = hotkeyValidationError else {
+            hotkeyValidationErrorLabel.stringValue = ""
+            hotkeyValidationErrorLabel.isHidden = true
+            return
+        }
+        switch result {
+        case .valid:
+            hotkeyValidationErrorLabel.stringValue = ""
+            hotkeyValidationErrorLabel.isHidden = true
+        case .reservedSystemShortcut:
+            hotkeyValidationErrorLabel.textColor = .systemRed
+            hotkeyValidationErrorLabel.stringValue = L10n.text(
+                "⚠︎ \(chord.displayString) is a reserved system shortcut and cannot be assigned.",
+                zh: "⚠︎ \(chord.displayString) 为系统保留快捷键，不可绑定。"
+            )
+            hotkeyValidationErrorLabel.isHidden = false
+        case .duplicate(let existingAction):
+            let actionTitle = Self.localizedHotkeyActionTitle(existingAction)
+            hotkeyValidationErrorLabel.textColor = .systemOrange
+            hotkeyValidationErrorLabel.stringValue = L10n.text(
+                "⚠︎ \(chord.displayString) is already assigned to “\(actionTitle)”. Choose another shortcut.",
+                zh: "⚠︎ \(chord.displayString) 已分配给“\(actionTitle)”，请更换其他快捷键。"
+            )
+            hotkeyValidationErrorLabel.isHidden = false
+        }
+    }
+
+    private static func localizedHotkeyActionTitle(_ action: HotkeyAction) -> String {
+        switch action {
+        case .toggleShelf:
+            return L10n.text("Show / Hide Shelf", zh: "打开 / 收起面板")
+        case .toggleStack:
+            return L10n.text("Toggle Paste Stack", zh: "切换粘贴队列")
+        case .pasteNextStack:
+            return L10n.text("Stack Paste Next", zh: "粘贴队列下一项")
+        }
+    }
+
+    /// Updates conflict labels and tint highlights beside each global shortcut recorder button.
+    private func syncHotkeyConflictIndicators() {
+        applyHotkeyConflictState(
+            action: .toggleShelf,
+            isRecording: recordingTarget == .shelf,
+            button: shelfHotkeyButton,
+            label: shelfConflictLabel
+        )
+        applyHotkeyConflictState(
+            action: .toggleStack,
+            isRecording: recordingTarget == .stack,
+            button: stackHotkeyButton,
+            label: stackConflictLabel
+        )
+        applyHotkeyConflictState(
+            action: .pasteNextStack,
+            isRecording: recordingTarget == .stackPasteNext,
+            button: stackPasteNextHotkeyButton,
+            label: stackPasteNextConflictLabel
+        )
+    }
+
+    private func applyHotkeyConflictState(
+        action: HotkeyAction,
+        isRecording: Bool,
+        button: NSButton,
+        label: NSTextField
+    ) {
+        let conflicted = !isRecording && (hotkeyRegistrationStatus[action] == false)
+        button.contentTintColor = conflicted ? .systemOrange : nil
+        label.isHidden = !conflicted
+        label.stringValue = conflicted
+            ? L10n.text("⚠︎ Conflict — click to rebind", zh: "⚠︎ 快捷键冲突，请点击修改")
+            : ""
     }
 
     private func refreshAccessibilityStatus() {
@@ -734,6 +1001,7 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
     }
 
     private func beginRecordingHotkey(for target: HotkeyTarget) {
+        hotkeyValidationError = nil
         if recordingTarget == target {
             stopRecordingHotkey(restoreRegistration: true)
             return
@@ -742,6 +1010,7 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         recordingTarget = target
         // Temporarily unregister Carbon hotkeys so the user can re-record an existing chord.
         hotkeyManager.unregisterAll()
+        onHotkeysSuspended?()
         syncAllControls()
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -752,6 +1021,7 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
 
     private func handleRecordedKeyEvent(_ event: NSEvent) -> NSEvent? {
         if event.keyCode == 53 {
+            hotkeyValidationError = nil
             stopRecordingHotkey(restoreRegistration: true)
             return nil
         }
@@ -765,7 +1035,21 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         }
 
         guard let target = recordingTarget else { return nil }
+
+        // Block duplicates against ClipJet's other global shortcuts and exact high-risk macOS reserved chords.
+        let validation = Self.validateRecordedHotkey(chord, for: target.action, settings: settings)
+        guard validation == .valid else {
+            NSSound.beep()
+            hotkeyValidationError = (chord, validation)
+            syncHotkeyValidationError()
+            return nil
+        }
+
+        hotkeyValidationError = nil
         stopRecordingHotkey(restoreRegistration: false)
+        // Track whether the coordinator synced fresh registration results inside `onSettingsChanged`
+        // so standalone usage still registers once while coordinated usage never double-registers.
+        hotkeyStatusUpdatedDuringCommit = false
         commitSettings { updated in
             switch target {
             case .shelf:
@@ -776,7 +1060,10 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
                 updated.stackPasteNextHotkey = chord
             }
         }
-        _ = hotkeyManager.registerAll(settings: settings)
+        if !hotkeyStatusUpdatedDuringCommit {
+            let status = hotkeyManager.registerAll(settings: settings)
+            updateHotkeyRegistrationStatus(status)
+        }
         return nil
     }
 
@@ -788,19 +1075,32 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         let wasRecording = (recordingTarget != nil)
         recordingTarget = nil
         if restoreRegistration && wasRecording {
-            _ = hotkeyManager.registerAll(settings: settings)
+            if let onRestoreHotkeys {
+                let status = onRestoreHotkeys()
+                updateHotkeyRegistrationStatus(status)
+            } else {
+                let status = hotkeyManager.registerAll(settings: settings)
+                updateHotkeyRegistrationStatus(status)
+            }
             syncAllControls()
         }
     }
 
     @objc private func handleResetHotkeys() {
+        hotkeyValidationError = nil
         stopRecordingHotkey(restoreRegistration: false)
+        // Force a fresh registration pass even if stored chords already match defaults (e.g. retrying after conflict).
+        onHotkeysSuspended?()
+        hotkeyStatusUpdatedDuringCommit = false
         commitSettings { updated in
             updated.shelfHotkey = .defaultShelf
             updated.stackHotkey = .defaultStackToggle
             updated.stackPasteNextHotkey = .defaultStackPasteNext
         }
-        _ = hotkeyManager.registerAll(settings: settings)
+        if !hotkeyStatusUpdatedDuringCommit {
+            let status = hotkeyManager.registerAll(settings: settings)
+            updateHotkeyRegistrationStatus(status)
+        }
     }
 
     // MARK: - General Actions
@@ -893,6 +1193,11 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
     @objc private func handleEdgeChanged() {
         let edge: ShelfEdge = (edgeSegmented.selectedSegment == 1) ? .top : .bottom
         commitSettings { $0.shelfEdge = edge }
+    }
+
+    @objc private func handleScreenModeChanged() {
+        let mode: ShelfScreenMode = (screenModeSegmented.selectedSegment == 1) ? .focusedWindow : .mouse
+        commitSettings { $0.shelfScreenMode = mode }
     }
 
     @objc private func handleCardSizeChanged() {
@@ -1031,27 +1336,83 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         storageStatusLabel.stringValue = L10n.text("Stats refreshed.", zh: "统计信息已刷新。")
     }
 
+    private func setMaintenanceButtonsEnabled(_ enabled: Bool) {
+        pruneButton.isEnabled = enabled
+        vacuumButton.isEnabled = enabled
+        exportButton.isEnabled = enabled
+        importButton.isEnabled = enabled
+        clearButton.isEnabled = enabled
+    }
+
+    private func beginStorageMaintenance(statusMessage: String) {
+        isMaintenanceRunning = true
+        storageStatusLabel.stringValue = statusMessage
+        setMaintenanceButtonsEnabled(false)
+        storageProgressIndicator.startAnimation(nil)
+    }
+
+    private func endStorageMaintenance() {
+        isMaintenanceRunning = false
+        storageProgressIndicator.stopAnimation(nil)
+        setMaintenanceButtonsEnabled(true)
+    }
+
     @objc private func handlePruneClicked() {
-        do {
-            let removed = try store.pruneExpiredItems(now: Date())
-            refreshStorageStats()
-            storageStatusLabel.stringValue = L10n.text("Pruned \(removed) expired unpinned item(s).", zh: "已清理 \(removed) 条过期未固定条目。")
-        } catch {
-            storageStatusLabel.stringValue = L10n.text("Prune failed: \(error.localizedDescription)", zh: "清理失败：\(error.localizedDescription)")
+        guard !isMaintenanceRunning else { return }
+        beginStorageMaintenance(statusMessage: L10n.text("Pruning expired items…", zh: "正在清理过期项…"))
+        let storeRef = store
+        let now = Date()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try storeRef.pruneExpiredItems(now: now) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.endStorageMaintenance()
+                    self.refreshStorageStats()
+                    switch result {
+                    case .success(let removed):
+                        self.storageStatusLabel.stringValue = L10n.text(
+                            "Pruned \(removed) expired unpinned item(s).",
+                            zh: "已清理 \(removed) 条过期未固定条目。"
+                        )
+                    case .failure(let error):
+                        self.storageStatusLabel.stringValue = L10n.text(
+                            "Prune failed: \(error.localizedDescription)",
+                            zh: "清理失败：\(error.localizedDescription)"
+                        )
+                    }
+                }
+            }
         }
     }
 
     @objc private func handleVacuumClicked() {
-        do {
-            try store.vacuum()
-            refreshStorageStats()
-            storageStatusLabel.stringValue = L10n.text("Database compacted.", zh: "数据库压缩完成。")
-        } catch {
-            storageStatusLabel.stringValue = L10n.text("Compact failed: \(error.localizedDescription)", zh: "压缩失败：\(error.localizedDescription)")
+        guard !isMaintenanceRunning else { return }
+        beginStorageMaintenance(statusMessage: L10n.text("Compacting database…", zh: "正在压缩数据库…"))
+        let storeRef = store
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try storeRef.vacuum() }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.endStorageMaintenance()
+                    self.refreshStorageStats()
+                    switch result {
+                    case .success:
+                        self.storageStatusLabel.stringValue = L10n.text("Database compacted.", zh: "数据库压缩完成。")
+                    case .failure(let error):
+                        self.storageStatusLabel.stringValue = L10n.text(
+                            "Compact failed: \(error.localizedDescription)",
+                            zh: "压缩失败：\(error.localizedDescription)"
+                        )
+                    }
+                }
+            }
         }
     }
 
     @objc private func handleExportBackupClicked() {
+        guard !isMaintenanceRunning else { return }
         let savePanel = NSSavePanel()
         savePanel.title = L10n.text("Export ClipJet Backup", zh: "导出 ClipJet 备份")
         savePanel.allowedContentTypes = [.json]
@@ -1063,16 +1424,38 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
 
         savePanel.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .OK, let url = savePanel.url else { return }
-            do {
-                try self.store.exportBackup(to: url, includeImages: includeImagesToggle.state == .on)
-                self.storageStatusLabel.stringValue = L10n.text("Exported backup to \(url.lastPathComponent).", zh: "备份已导出至 \(url.lastPathComponent)。")
-            } catch {
-                self.storageStatusLabel.stringValue = L10n.text("Export failed: \(error.localizedDescription)", zh: "导出失败：\(error.localizedDescription)")
+            guard !self.isMaintenanceRunning else { return }
+            let includeImages = (includeImagesToggle.state == .on)
+            let fileName = url.lastPathComponent
+            self.beginStorageMaintenance(statusMessage: L10n.text("Exporting backup…", zh: "正在导出备份…"))
+            let storeRef = self.store
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let result = Result { try storeRef.exportBackup(to: url, includeImages: includeImages) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.endStorageMaintenance()
+                        self.refreshStorageStats()
+                        switch result {
+                        case .success:
+                            self.storageStatusLabel.stringValue = L10n.text(
+                                "Exported backup to \(fileName).",
+                                zh: "备份已导出至 \(fileName)。"
+                            )
+                        case .failure(let error):
+                            self.storageStatusLabel.stringValue = L10n.text(
+                                "Export failed: \(error.localizedDescription)",
+                                zh: "导出失败：\(error.localizedDescription)"
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 
     @objc private func handleImportBackupClicked() {
+        guard !isMaintenanceRunning else { return }
         let openPanel = NSOpenPanel()
         openPanel.title = L10n.text("Import ClipJet Backup", zh: "导入 ClipJet 备份")
         openPanel.allowedContentTypes = [.json]
@@ -1082,24 +1465,45 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
 
         openPanel.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .OK, let url = openPanel.url else { return }
-            do {
-                let imported = try self.store.importBackup(from: url)
-                self.settings = self.store.settings()
-                L10n.setLanguage(self.settings.language)
-                self.onSettingsChanged(self.settings)
-                let currentTab = self.tabView.selectedTabViewItem.map { self.tabView.indexOfTabViewItem($0) } ?? 0
-                self.rebuildTabs(preservingSelectedIndex: currentTab)
-                self.syncAllControls()
-                self.refreshStorageStats()
-                self.refreshAccessibilityStatus()
-                self.storageStatusLabel.stringValue = L10n.text("Imported \(imported) item(s) from \(url.lastPathComponent).", zh: "已从 \(url.lastPathComponent) 导入 \(imported) 条记录。")
-            } catch {
-                self.storageStatusLabel.stringValue = L10n.text("Import failed: \(error.localizedDescription)", zh: "导入失败：\(error.localizedDescription)")
+            guard !self.isMaintenanceRunning else { return }
+            let fileName = url.lastPathComponent
+            self.beginStorageMaintenance(statusMessage: L10n.text("Importing backup…", zh: "正在导入备份…"))
+            let storeRef = self.store
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let result = Result { try storeRef.importBackup(from: url) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.endStorageMaintenance()
+                        switch result {
+                        case .success(let imported):
+                            self.settings = self.store.settings()
+                            L10n.setLanguage(self.settings.language)
+                            self.onSettingsChanged(self.settings)
+                            let currentTab = self.tabView.selectedTabViewItem.map { self.tabView.indexOfTabViewItem($0) } ?? 0
+                            self.rebuildTabs(preservingSelectedIndex: currentTab)
+                            self.syncAllControls()
+                            self.refreshStorageStats()
+                            self.refreshAccessibilityStatus()
+                            self.storageStatusLabel.stringValue = L10n.text(
+                                "Imported \(imported) item(s) from \(fileName).",
+                                zh: "已从 \(fileName) 导入 \(imported) 条记录。"
+                            )
+                        case .failure(let error):
+                            self.refreshStorageStats()
+                            self.storageStatusLabel.stringValue = L10n.text(
+                                "Import failed: \(error.localizedDescription)",
+                                zh: "导入失败：\(error.localizedDescription)"
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 
     @objc private func handleClearHistoryClicked() {
+        guard !isMaintenanceRunning else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = L10n.text("Clear Unpinned History?", zh: "确认清空未固定的历史记录？")
@@ -1112,12 +1516,29 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
 
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .alertFirstButtonReturn else { return }
-            do {
-                try self.store.clearHistory(includePinned: false)
-                self.refreshStorageStats()
-                self.storageStatusLabel.stringValue = L10n.text("Unpinned history cleared.", zh: "已清空未固定历史。")
-            } catch {
-                self.storageStatusLabel.stringValue = L10n.text("Clear failed: \(error.localizedDescription)", zh: "清空失败：\(error.localizedDescription)")
+            guard !self.isMaintenanceRunning else { return }
+            // Flush pending soft-deletions on the main thread before clearing history in the background.
+            self.onBeforeClearHistory?()
+            self.beginStorageMaintenance(statusMessage: L10n.text("Clearing unpinned history…", zh: "正在清空未固定历史…"))
+            let storeRef = self.store
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let result = Result { try storeRef.clearHistory(includePinned: false) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.endStorageMaintenance()
+                        self.refreshStorageStats()
+                        switch result {
+                        case .success:
+                            self.storageStatusLabel.stringValue = L10n.text("Unpinned history cleared.", zh: "已清空未固定历史。")
+                        case .failure(let error):
+                            self.storageStatusLabel.stringValue = L10n.text(
+                                "Clear failed: \(error.localizedDescription)",
+                                zh: "清空失败：\(error.localizedDescription)"
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1159,6 +1580,24 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
             view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
         }
         return box
+    }
+
+    private func makeHotkeyRow(_ title: String, _ button: NSButton, _ conflictLabel: NSTextField) -> NSStackView {
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 12.5)
+        label.alignment = .right
+        label.widthAnchor.constraint(equalToConstant: 155).isActive = true
+
+        conflictLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        conflictLabel.textColor = .systemOrange
+        conflictLabel.lineBreakMode = .byTruncatingTail
+        conflictLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [label, button, conflictLabel, NSView()])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
+        return row
     }
 
     private func makeLabeledRow(_ title: String, _ control: NSView) -> NSStackView {
@@ -1204,6 +1643,11 @@ public final class SettingsWindowController: NSObject, NSTableViewDataSource, NS
         alert.addButton(withTitle: L10n.text("OK", zh: "好"))
         alert.beginSheetModal(for: window, completionHandler: nil)
     }
+}
+
+/// Flipped document container ensuring top-aligned vertical scrolling for the shortcut cheat sheet.
+private final class FlippedShortcutsDocumentView: NSView {
+    override var isFlipped: Bool { true }
 }
 
 /// Cell showing an excluded app's icon, display name, and bundle identifier.

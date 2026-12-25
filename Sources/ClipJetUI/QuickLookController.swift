@@ -10,68 +10,279 @@ import QuickLookUI
 public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
     private static let candidateImageExtensions = ["png", "jpg", "jpeg", "tiff", "tif", "gif", "heic", "webp"]
     private static let inlineHTMLSyncByteLimit = 64 * 1024
+    /// Maximum UTF-8 byte length for synchronous JSON pretty-printing on the main thread (512 KB).
+    private nonisolated static let jsonSyncPrettyByteLimit = 512 * 1024
+    /// Maximum UTF-8 byte length for asynchronous background JSON pretty-printing (4 MB); larger payloads render immediately with preview truncation.
+    private nonisolated static let jsonAsyncPrettyByteLimit = 4 * 1024 * 1024
+    /// Maximum UTF-8 byte length shown in the initial placeholder preview while large JSON formats off the main thread (16 KB).
+    private nonisolated static let asyncJSONPlaceholderByteLimit = 16 * 1024
+    /// Maximum UTF-8 byte length allowed for a single unbroken line before truncating the preview to prevent CoreText soft-wrap stalls (64 KB).
+    private nonisolated static let longSingleLineByteThreshold = 64 * 1024
+    /// Maximum UTF-8 byte length rendered in full in `NSTextView` before truncating the preview for UI responsiveness (4 MB).
+    private nonisolated static let fullPreviewByteLimit = 4 * 1024 * 1024
+    /// Maximum UTF-8 byte length rendered in the truncated preview fallback for oversized or ultra-long single-line payloads (16 KB).
+    private nonisolated static let truncatedPreviewByteLimit = 16 * 1024
+    /// Maximum UTF-8 byte prefix sampled for synchronous code-language and Markdown heuristics on large payloads (32 KB).
+    private nonisolated static let classificationSampleByteLimit = 32 * 1024
+    private static let jsonFormatQueue = DispatchQueue(
+        label: "com.clipjet.ui.quicklook-json-format",
+        qos: .userInitiated
+    )
+
+    /// Invoked after the user manually closes the preview (via Esc, Space, Close button, ⌘W, or the window close button)
+    /// so the caller can return focus to the Shelf. Not invoked when switching items or closing programmatically.
+    public var onDismiss: (() -> Void)?
+
+    /// Invoked when the user triggers Paste directly from Quick Look (Paste button, `Return`, `⇧Return`, or `⌘↩`).
+    /// The second parameter is `true` when plain-text-only pasting was requested.
+    public var onPasteItem: ((ClipboardItem, Bool) -> Void)?
+
+    /// Invoked when the user steps to an adjacent card (`-1` for previous, `+1` for next) using `←`/`→` or `⌘←`/`⌘→`.
+    /// Returning a `ClipboardItem` refreshes the active preview in place.
+    public var onStepSelection: ((Int) -> ClipboardItem?)?
 
     private let store: ClipJetStore
+    private let watcher: PasteboardWatcher?
+    private let pasteboard: NSPasteboard
     private var previewURLs: [URL] = []
     private var customPanel: PreviewFloatingPanel?
     private var currentItem: ClipboardItem?
     private var currentPayload: MaterializedPayload?
+    private var currentContentMode: PreviewContentMode?
     private var currentCopyText: String?
     private var currentLinkURL: URL?
     private var currentTextView: NSTextView?
     private var currentTextScrollView: NSScrollView?
     private var currentIsCodeSurface: Bool = false
+    private var pendingAsyncJSONRawText: String?
+    private var headerBadgeLabel: NSTextField?
     private var copyButtonRef: NSButton?
     private var copyResetWorkItem: DispatchWorkItem?
     private var renderGeneration: UInt64 = 0
+    private var isPresentingPreview: Bool = false
+    private var isNativePreviewActive: Bool = false
+    private var lastAvoidingShelfFrame: NSRect?
+    private var lastTargetScreen: NSScreen?
+    private var lastCustomPanelFrame: NSRect?
+    nonisolated(unsafe) private var windowCloseObserver: NSObjectProtocol?
 
     /// Creates a Quick Look preview controller bound to the local store.
-    /// - Parameter store: Store used to resolve full text payloads and blob URLs.
-    public init(store: ClipJetStore) {
+    /// - Parameters:
+    ///   - store: Store used to resolve full text payloads and blob URLs.
+    ///   - watcher: Optional pasteboard watcher synchronized on internal copies so Quick Look copies do not re-enter history.
+    ///   - pasteboard: Pasteboard written to when the user clicks Copy in Quick Look; defaults to `NSPasteboard.general`.
+    public init(
+        store: ClipJetStore,
+        watcher: PasteboardWatcher? = nil,
+        pasteboard: NSPasteboard = .general
+    ) {
         self.store = store
+        self.watcher = watcher
+        self.pasteboard = pasteboard
         super.init()
+        installWindowCloseObserver()
+    }
+
+    deinit {
+        if let observer = windowCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     /// Opens a preview for the given clipboard item using native `QLPreviewPanel` when possible
     /// and falling back to the custom floating inspector panel otherwise.
-    /// - Parameter item: Clipboard item to preview.
-    public func preview(item: ClipboardItem) {
-        close()
-        currentItem = item
-
-        let urls = resolveNativePreviewURLs(for: item)
-        if !urls.isEmpty, presentNativeQuickLook(urls: urls) {
-            return
-        }
-
-        presentCustomPanel(for: item)
+    /// Switching items does not fire `onDismiss`.
+    /// - Parameters:
+    ///   - item: Clipboard item to preview.
+    ///   - avoidingShelfFrame: Optional visible shelf frame so the inspector opens unobstructed on the same screen.
+    ///   - targetScreen: Optional screen hosting the shelf (defaults to the screen under the cursor or `NSScreen.main`).
+    public func preview(
+        item: ClipboardItem,
+        avoidingShelfFrame: NSRect? = nil,
+        targetScreen: NSScreen? = nil
+    ) {
+        lastAvoidingShelfFrame = avoidingShelfFrame
+        lastTargetScreen = targetScreen
+        present(
+            item: item,
+            preservingCustomPanelFrame: false,
+            avoidingShelfFrame: avoidingShelfFrame,
+            targetScreen: targetScreen
+        )
     }
 
-    /// Closes whichever preview window (native Quick Look or custom inspector) is currently open.
+    /// Closes whichever preview window (native Quick Look or custom inspector) is currently open
+    /// without firing the user-dismissal `onDismiss` callback.
     public func close() {
+        finishClose(notifyDismiss: false, orderOutWindows: true)
+    }
+
+    private func dismissByUser() {
+        finishClose(notifyDismiss: true, orderOutWindows: true)
+    }
+
+    private func finishClose(notifyDismiss: Bool, orderOutWindows: Bool) {
+        let wasPresenting = isPresentingPreview
+        isPresentingPreview = false
+        isNativePreviewActive = false
+
         renderGeneration &+= 1
         copyResetWorkItem?.cancel()
         copyResetWorkItem = nil
 
         if QLPreviewPanel.sharedPreviewPanelExists(),
            let sharedPanel = QLPreviewPanel.shared(),
-           sharedPanel.dataSource === self,
-           sharedPanel.isVisible {
-            sharedPanel.orderOut(nil)
+           sharedPanel.dataSource === self {
+            if orderOutWindows && sharedPanel.isVisible {
+                sharedPanel.orderOut(nil)
+            }
             sharedPanel.dataSource = nil
             sharedPanel.delegate = nil
         }
 
-        customPanel?.orderOut(nil)
+        if let panel = customPanel {
+            if panel.isVisible {
+                lastCustomPanelFrame = panel.frame
+                if orderOutWindows {
+                    panel.orderOut(nil)
+                }
+            }
+        }
+
         previewURLs = []
         currentItem = nil
         currentPayload = nil
+        currentContentMode = nil
         currentCopyText = nil
         currentLinkURL = nil
         currentTextView = nil
         currentTextScrollView = nil
         currentIsCodeSurface = false
+        pendingAsyncJSONRawText = nil
+        headerBadgeLabel = nil
         copyButtonRef = nil
+
+        if notifyDismiss && wasPresenting {
+            onDismiss?()
+        }
+    }
+
+    private func installWindowCloseObserver() {
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let closedWindow = notification.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let self, let closedWindow, self.isPresentingPreview else { return }
+                if !self.isNativePreviewActive, closedWindow === self.customPanel {
+                    self.finishClose(notifyDismiss: true, orderOutWindows: false)
+                } else if self.isNativePreviewActive,
+                          QLPreviewPanel.sharedPreviewPanelExists(),
+                          closedWindow === QLPreviewPanel.shared() {
+                    self.finishClose(notifyDismiss: true, orderOutWindows: false)
+                }
+            }
+        }
+    }
+
+    private func present(
+        item: ClipboardItem,
+        preservingCustomPanelFrame: Bool,
+        avoidingShelfFrame: NSRect?,
+        targetScreen: NSScreen?
+    ) {
+        let urls = resolveNativePreviewURLs(for: item)
+        if !urls.isEmpty {
+            // If switching from the custom inspector, hide it silently without triggering `onDismiss`.
+            if let panel = customPanel, panel.isVisible {
+                lastCustomPanelFrame = panel.frame
+                panel.orderOut(nil)
+            }
+            resetCustomContentState()
+
+            if isNativePreviewActive,
+               QLPreviewPanel.sharedPreviewPanelExists(),
+               let sharedPanel = QLPreviewPanel.shared(),
+               sharedPanel.dataSource === self,
+               sharedPanel.isVisible {
+                // Refresh native Quick Look in place to avoid window flicker while stepping across images/files.
+                currentItem = item
+                previewURLs = urls
+                sharedPanel.reloadData()
+                sharedPanel.currentPreviewItemIndex = 0
+                isPresentingPreview = true
+                isNativePreviewActive = true
+                return
+            }
+
+            if presentNativeQuickLook(urls: urls) {
+                currentItem = item
+                isPresentingPreview = true
+                isNativePreviewActive = true
+                return
+            }
+        }
+
+        // Hide native Quick Look silently when transitioning to the custom inspector.
+        if QLPreviewPanel.sharedPreviewPanelExists(),
+           let sharedPanel = QLPreviewPanel.shared(),
+           sharedPanel.dataSource === self {
+            if sharedPanel.isVisible {
+                sharedPanel.orderOut(nil)
+            }
+            sharedPanel.dataSource = nil
+            sharedPanel.delegate = nil
+        }
+        previewURLs = []
+        isNativePreviewActive = false
+
+        presentCustomPanel(
+            for: item,
+            preservingFrame: preservingCustomPanelFrame,
+            avoidingShelfFrame: avoidingShelfFrame,
+            targetScreen: targetScreen
+        )
+    }
+
+    private func resetCustomContentState() {
+        renderGeneration &+= 1
+        copyResetWorkItem?.cancel()
+        copyResetWorkItem = nil
+        currentPayload = nil
+        currentContentMode = nil
+        currentCopyText = nil
+        currentLinkURL = nil
+        currentTextView = nil
+        currentTextScrollView = nil
+        currentIsCodeSurface = false
+        pendingAsyncJSONRawText = nil
+        headerBadgeLabel = nil
+        copyButtonRef = nil
+    }
+
+    @discardableResult
+    private func stepSelection(delta: Int) -> Bool {
+        guard let onStepSelection else { return false }
+        guard let nextItem = onStepSelection(delta) else { return true }
+        if nextItem.id == currentItem?.id {
+            return true
+        }
+        present(
+            item: nextItem,
+            preservingCustomPanelFrame: true,
+            avoidingShelfFrame: lastAvoidingShelfFrame,
+            targetScreen: lastTargetScreen
+        )
+        return true
+    }
+
+    private func triggerPaste(plainTextOnly: Bool) {
+        guard let item = currentItem else { return }
+        // Close without firing `onDismiss` so the caller can paste directly without re-focusing the Shelf.
+        finishClose(notifyDismiss: false, orderOutWindows: true)
+        onPasteItem?(item, plainTextOnly)
     }
 
     // MARK: - QLPreviewPanelDataSource
@@ -89,12 +300,40 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
 
     // MARK: - QLPreviewPanelDelegate
 
-    /// Allows Space or Escape inside Quick Look to dismiss the panel cleanly.
+    /// Handles keyboard dismissal (Space/Esc), immediate paste (Return/⇧Return/⌘Return),
+    /// and card stepping (`←`/`→`, `⌘←`/`⌘→`) inside native Quick Look.
     public func previewPanel(_ panel: QLPreviewPanel?, handle event: NSEvent?) -> Bool {
         guard let event, event.type == .keyDown else { return false }
-        if event.keyCode == 49 || event.keyCode == 53 {
-            close()
-            return true
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+
+        switch event.keyCode {
+        case 49, 53: // Space / Escape
+            if mods.isEmpty {
+                dismissByUser()
+                return true
+            }
+        case 36, 76: // Return / Keypad Enter
+            if mods.isEmpty || mods == .shift || mods == .command || mods == [.command, .shift] {
+                triggerPaste(plainTextOnly: mods.contains(.shift))
+                return true
+            }
+        case 123, 124: // Left / Right arrow
+            let delta = (event.keyCode == 123) ? -1 : 1
+            if mods == .command {
+                return stepSelection(delta: delta)
+            }
+            if mods.isEmpty {
+                // When previewing a multi-file item, let Quick Look cycle internal files until reaching an edge.
+                if previewURLs.count > 1, let panel {
+                    let index = panel.currentPreviewItemIndex
+                    if (delta < 0 && index > 0) || (delta > 0 && index < previewURLs.count - 1) {
+                        return false
+                    }
+                }
+                return stepSelection(delta: delta)
+            }
+        default:
+            break
         }
         return false
     }
@@ -129,6 +368,8 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
         previewURLs = urls
         panel.dataSource = self
         panel.delegate = self
+        panel.level = Theme.auxiliaryPanelWindowLevel
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.reloadData()
         panel.currentPreviewItemIndex = 0
         panel.makeKeyAndOrderFront(nil)
@@ -149,7 +390,26 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
         case plainText(text: String)
     }
 
-    private func presentCustomPanel(for item: ClipboardItem) {
+    private enum SafeTextRenderStyle {
+        case code(language: String?)
+        case markdown
+        case plainText
+    }
+
+    private struct ResolvedContentMode {
+        let mode: PreviewContentMode
+        let needsAsyncJSONPrettyPrint: Bool
+    }
+
+    private func presentCustomPanel(
+        for item: ClipboardItem,
+        preservingFrame: Bool,
+        avoidingShelfFrame: NSRect?,
+        targetScreen: NSScreen?
+    ) {
+        resetCustomContentState()
+        currentItem = item
+
         let payload = store.materialize(itemID: item.id)
         let fullText = payload?.plainText ?? item.preview
         currentPayload = payload
@@ -164,29 +424,51 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
             currentLinkURL = nil
         }
 
-        let panel = PreviewFloatingPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: 470),
-            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        panel.title = item.displayTitle
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.isReleasedWhenClosed = false
-        panel.minSize = NSSize(width: 440, height: 320)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.onDismissRequested = { [weak self] in
-            self?.close()
+        // Reuse the existing inspector panel in place when stepping items so its frame never flickers.
+        let panel: PreviewFloatingPanel
+        let wasAlreadyVisible: Bool
+        if let existing = customPanel {
+            panel = existing
+            wasAlreadyVisible = existing.isVisible
+        } else {
+            let created = PreviewFloatingPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 620, height: 470),
+                styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            created.titleVisibility = .hidden
+            created.titlebarAppearsTransparent = true
+            created.isFloatingPanel = true
+            created.level = Theme.auxiliaryPanelWindowLevel
+            created.isReleasedWhenClosed = false
+            created.minSize = NSSize(width: 440, height: 320)
+            created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            created.onDismissRequested = { [weak self] in
+                self?.dismissByUser()
+            }
+            created.onPasteRequested = { [weak self] plainTextOnly in
+                self?.triggerPaste(plainTextOnly: plainTextOnly)
+            }
+            created.onStepRequested = { [weak self] delta in
+                self?.stepSelection(delta: delta) ?? false
+            }
+            customPanel = created
+            panel = created
+            wasAlreadyVisible = false
         }
+
+        panel.title = item.displayTitle
+        panel.level = Theme.auxiliaryPanelWindowLevel
         Theme.applyAppearance(store.settings().appearanceMode, to: panel)
 
         let isDark = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let contentMode = resolveContentMode(for: item, payload: payload, fullText: fullText)
+        let resolved = resolveContentMode(for: item, payload: payload, fullText: fullText)
+        let contentMode = resolved.mode
+        currentContentMode = contentMode
+        pendingAsyncJSONRawText = resolved.needsAsyncJSONPrettyPrint ? fullText : nil
 
-        let effectView = AppearanceAwareVisualEffectView()
+        let effectView = AppearanceAwareVisualEffectView(initialIsDark: isDark)
         effectView.material = .popover
         effectView.blendingMode = .behindWindow
         effectView.state = .active
@@ -203,15 +485,19 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
             payload: payload,
             fullText: fullText,
             contentMode: contentMode,
-            isDark: isDark
+            isDark: isDark,
+            needsAsyncJSONPrettyPrint: resolved.needsAsyncJSONPrettyPrint
         )
         let bottomSeparator = makeDivider()
         let footerView = buildFooterView()
 
         effectView.onAppearanceChanged = { [weak self] effectiveAppearance in
-            guard let self else { return }
+            // Guard against stale appearance callbacks arriving after stepping to another card.
+            guard let self,
+                  self.currentItem?.id == item.id,
+                  let activeMode = self.currentContentMode else { return }
             let nowDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            self.refreshDynamicAppearance(for: item, contentMode: contentMode, isDark: nowDark, appearance: effectiveAppearance)
+            self.refreshDynamicAppearance(for: item, contentMode: activeMode, isDark: nowDark, appearance: effectiveAppearance)
         }
 
         headerView.translatesAutoresizingMaskIntoConstraints = false
@@ -251,45 +537,164 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
             footerView.bottomAnchor.constraint(equalTo: effectView.bottomAnchor, constant: -14)
         ])
 
-        customPanel = panel
-        panel.center()
-        panel.makeKeyAndOrderFront(nil)
+        // Reset responder so stale selections from a prior item never block Space/arrow shortcuts.
+        panel.makeFirstResponder(nil)
+
+        if preservingFrame && wasAlreadyVisible {
+            // Keep the current on-screen panel frame intact.
+        } else if preservingFrame,
+                  let savedFrame = lastCustomPanelFrame,
+                  Self.isFrameOnAnyScreen(savedFrame) {
+            panel.setFrame(savedFrame, display: false)
+        } else {
+            let resolvedScreen = targetScreen
+                ?? NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
+            if let resolvedScreen {
+                let targetFrame = Self.preferredPanelFrame(
+                    panelSize: panel.frame.size,
+                    minSize: panel.minSize,
+                    visibleFrame: resolvedScreen.visibleFrame,
+                    shelfFrame: avoidingShelfFrame
+                )
+                panel.setFrame(targetFrame, display: false)
+            } else {
+                panel.center()
+            }
+        }
+
+        isPresentingPreview = true
+        isNativePreviewActive = false
+        if !wasAlreadyVisible || !panel.isKeyWindow {
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private static func isFrameOnAnyScreen(_ frame: NSRect) -> Bool {
+        NSScreen.screens.contains { screen in
+            let intersection = screen.visibleFrame.intersection(frame)
+            return !intersection.isNull && intersection.width >= 80 && intersection.height >= 80
+        }
+    }
+
+    /// Computes an unobstructed screen frame for the custom preview inspector on the shelf's display,
+    /// placing it cleanly above a bottom shelf or below a top shelf whenever vertical space permits.
+    /// - Parameters:
+    ///   - panelSize: Preferred preview panel dimensions.
+    ///   - minSize: Minimum allowed preview dimensions.
+    ///   - visibleFrame: Target display's `visibleFrame`.
+    ///   - shelfFrame: Optional currently visible shelf frame on the same screen.
+    /// - Returns: Clamped frame positioned cleanly within `visibleFrame`.
+    public static func preferredPanelFrame(
+        panelSize: NSSize,
+        minSize: NSSize,
+        visibleFrame: NSRect,
+        shelfFrame: NSRect?
+    ) -> NSRect {
+        let margin: CGFloat = 14
+        let width = min(panelSize.width, max(minSize.width, visibleFrame.width - margin * 2))
+        let x = floor(visibleFrame.midX - width * 0.5)
+
+        if let shelf = shelfFrame, shelf.intersects(visibleFrame) {
+            let spaceAbove = visibleFrame.maxY - shelf.maxY - margin * 2
+            let spaceBelow = shelf.minY - visibleFrame.minY - margin * 2
+
+            // Prefer whichever side of the shelf has more clear vertical room.
+            if spaceAbove >= spaceBelow && spaceAbove >= minSize.height {
+                let height = min(panelSize.height, spaceAbove)
+                let y = floor(shelf.maxY + margin + (spaceAbove - height) * 0.5)
+                return NSRect(x: x, y: y, width: width, height: height)
+            }
+            if spaceBelow > spaceAbove && spaceBelow >= minSize.height {
+                let height = min(panelSize.height, spaceBelow)
+                let y = floor(visibleFrame.minY + margin + (spaceBelow - height) * 0.5)
+                return NSRect(x: x, y: y, width: width, height: height)
+            }
+        }
+
+        let height = min(panelSize.height, max(minSize.height, visibleFrame.height - margin * 2))
+        let y = floor(visibleFrame.midY - height * 0.5)
+        return NSRect(x: x, y: y, width: width, height: height)
     }
 
     private func resolveContentMode(
         for item: ClipboardItem,
         payload: MaterializedPayload?,
         fullText: String
-    ) -> PreviewContentMode {
-        let formatted = prettyPrintedJSONIfValid(fullText)
-        if item.type == .code || formatted.didPrettyPrint {
-            let detectedLanguage = formatted.didPrettyPrint
-                ? "json"
-                : ContentClassifier.detectCodeLanguage(formatted.text)
-            return .code(text: formatted.text, language: detectedLanguage)
+    ) -> ResolvedContentMode {
+        let byteCount = fullText.utf8.count
+
+        // Synchronously pretty-print JSON only up to 512 KB to guarantee sub-frame preview opening.
+        if byteCount <= Self.jsonSyncPrettyByteLimit {
+            let formatted = Self.prettyPrintedJSONIfValid(fullText, maxBytes: Self.jsonSyncPrettyByteLimit)
+            if formatted.didPrettyPrint {
+                return ResolvedContentMode(
+                    mode: .code(text: formatted.text, language: "json"),
+                    needsAsyncJSONPrettyPrint: false
+                )
+            }
+        }
+
+        // Between 512 KB and 4 MB, show a bounded placeholder immediately and pretty-print JSON candidates off the main thread.
+        let canAsyncPrettyJSON = byteCount > Self.jsonSyncPrettyByteLimit
+            && byteCount <= Self.jsonAsyncPrettyByteLimit
+            && Self.looksLikeJSONContainer(fullText)
+
+        if item.type == .code {
+            let detectedLanguage: String?
+            if canAsyncPrettyJSON
+                || (byteCount > Self.jsonAsyncPrettyByteLimit && Self.looksLikeJSONContainer(fullText)) {
+                detectedLanguage = "json"
+            } else {
+                // Sample only a bounded prefix so multi-megabyte code never triggers full-buffer regex/JSON scans on the main thread.
+                let sample = Self.safeUTF8Prefix(fullText, maxBytes: Self.classificationSampleByteLimit)
+                detectedLanguage = ContentClassifier.detectCodeLanguage(sample)
+            }
+            return ResolvedContentMode(
+                mode: .code(text: fullText, language: detectedLanguage),
+                needsAsyncJSONPrettyPrint: canAsyncPrettyJSON
+            )
         }
 
         if item.type == .richText {
             let hasRTF = payload?.rtfData?.isEmpty == false
             let hasHTML = payload?.htmlData?.isEmpty == false
             if hasRTF || hasHTML {
-                return .richText(
-                    rtfData: payload?.rtfData,
-                    htmlData: payload?.htmlData,
-                    fallbackText: fullText
+                return ResolvedContentMode(
+                    mode: .richText(
+                        rtfData: payload?.rtfData,
+                        htmlData: payload?.htmlData,
+                        fallbackText: fullText
+                    ),
+                    needsAsyncJSONPrettyPrint: false
                 )
             }
-            if ContentClassifier.looksLikeMarkdown(fullText) {
-                return .markdown(text: fullText)
+            if canAsyncPrettyJSON {
+                return ResolvedContentMode(mode: .plainText(text: fullText), needsAsyncJSONPrettyPrint: true)
             }
-            return .plainText(text: fullText)
+            if byteCount <= Self.jsonAsyncPrettyByteLimit {
+                let sample = Self.safeUTF8Prefix(fullText, maxBytes: Self.classificationSampleByteLimit)
+                if ContentClassifier.looksLikeMarkdown(sample) {
+                    return ResolvedContentMode(mode: .markdown(text: fullText), needsAsyncJSONPrettyPrint: false)
+                }
+            }
+            return ResolvedContentMode(mode: .plainText(text: fullText), needsAsyncJSONPrettyPrint: false)
         }
 
-        if item.type == .text, ContentClassifier.looksLikeMarkdown(fullText) {
-            return .markdown(text: fullText)
+        if item.type == .text {
+            if canAsyncPrettyJSON {
+                return ResolvedContentMode(mode: .plainText(text: fullText), needsAsyncJSONPrettyPrint: true)
+            }
+            if byteCount <= Self.jsonAsyncPrettyByteLimit {
+                let sample = Self.safeUTF8Prefix(fullText, maxBytes: Self.classificationSampleByteLimit)
+                if ContentClassifier.looksLikeMarkdown(sample) {
+                    return ResolvedContentMode(mode: .markdown(text: fullText), needsAsyncJSONPrettyPrint: false)
+                }
+            }
         }
 
-        return .plainText(text: fullText)
+        return ResolvedContentMode(mode: .plainText(text: fullText), needsAsyncJSONPrettyPrint: false)
     }
 
     private func buildHeaderView(item: ClipboardItem, contentMode: PreviewContentMode) -> NSView {
@@ -343,6 +748,7 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
         pillLabel.font = .systemFont(ofSize: 11, weight: .semibold)
         pillLabel.textColor = pillColor
         pillLabel.translatesAutoresizingMaskIntoConstraints = false
+        headerBadgeLabel = pillLabel
 
         let pillRow = NSStackView(views: [pillIcon, pillLabel])
         pillRow.orientation = .horizontal
@@ -421,7 +827,8 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
         payload: MaterializedPayload?,
         fullText: String,
         contentMode: PreviewContentMode,
-        isDark: Bool
+        isDark: Bool,
+        needsAsyncJSONPrettyPrint: Bool
     ) -> NSView {
         if item.type == .color, let colorInfo = resolveColorInfo(item: item, text: fullText) {
             return buildColorInspectorView(colorInfo: colorInfo)
@@ -454,61 +861,75 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
         let initialAttributed: NSAttributedString
         let needsAsyncRichRender: Bool
 
-        switch contentMode {
-        case .code(let codeText, let language):
-            isCodeSurface = true
-            initialAttributed = RichPreviewRenderer.shared.renderCode(
-                codeText,
-                language: language,
-                isDark: isDark,
-                fontSize: 12.5
+        if needsAsyncJSONPrettyPrint {
+            if case .code = contentMode {
+                isCodeSurface = true
+            } else {
+                isCodeSurface = false
+            }
+            // Show only a bounded prefix while background JSON formatting runs so CoreText never wraps a megabyte single line on frame 1.
+            initialAttributed = buildAsyncJSONPlaceholderAttributedString(
+                rawText: fullText,
+                isCodeSurface: isCodeSurface,
+                isDark: isDark
             )
             needsAsyncRichRender = false
-
-        case .markdown(let mdText):
-            isCodeSurface = false
-            initialAttributed = RichPreviewRenderer.shared.renderMarkdown(
-                mdText,
-                isDark: isDark,
-                fontSize: 13
-            )
-            needsAsyncRichRender = false
-
-        case .richText(let rtfData, let htmlData, let fallbackText):
-            isCodeSurface = false
-            if rtfData?.isEmpty == false {
-                // Render readable plain text immediately and decode RTF on the background queue to prevent UI hitches.
-                initialAttributed = RichPreviewRenderer.shared.renderPlainText(
-                    fallbackText,
-                    isDark: isDark,
-                    fontSize: 13
-                )
-                needsAsyncRichRender = true
-            } else if let htmlData, !htmlData.isEmpty, htmlData.count <= Self.inlineHTMLSyncByteLimit {
-                initialAttributed = RichPreviewRenderer.shared.renderHTML(
-                    htmlData,
-                    fallbackText: fallbackText,
-                    isDark: isDark,
-                    fontSize: 13
+        } else {
+            switch contentMode {
+            case .code(let codeText, let language):
+                isCodeSurface = true
+                initialAttributed = renderSafeTextPreview(
+                    codeText,
+                    style: .code(language: language),
+                    isDark: isDark
                 )
                 needsAsyncRichRender = false
-            } else {
-                initialAttributed = RichPreviewRenderer.shared.renderPlainText(
-                    fallbackText,
-                    isDark: isDark,
-                    fontSize: 13
-                )
-                needsAsyncRichRender = (htmlData?.isEmpty == false)
-            }
 
-        case .plainText(let plain):
-            isCodeSurface = false
-            initialAttributed = RichPreviewRenderer.shared.renderPlainText(
-                plain,
-                isDark: isDark,
-                fontSize: 13
-            )
-            needsAsyncRichRender = false
+            case .markdown(let mdText):
+                isCodeSurface = false
+                initialAttributed = renderSafeTextPreview(
+                    mdText,
+                    style: .markdown,
+                    isDark: isDark
+                )
+                needsAsyncRichRender = false
+
+            case .richText(let rtfData, let htmlData, let fallbackText):
+                isCodeSurface = false
+                if rtfData?.isEmpty == false {
+                    // Render readable plain text immediately and decode RTF on the background queue to prevent UI hitches.
+                    initialAttributed = renderSafeTextPreview(
+                        fallbackText,
+                        style: .plainText,
+                        isDark: isDark
+                    )
+                    needsAsyncRichRender = true
+                } else if let htmlData, !htmlData.isEmpty, htmlData.count <= Self.inlineHTMLSyncByteLimit {
+                    initialAttributed = RichPreviewRenderer.shared.renderHTML(
+                        htmlData,
+                        fallbackText: fallbackText,
+                        isDark: isDark,
+                        fontSize: 13
+                    )
+                    needsAsyncRichRender = false
+                } else {
+                    initialAttributed = renderSafeTextPreview(
+                        fallbackText,
+                        style: .plainText,
+                        isDark: isDark
+                    )
+                    needsAsyncRichRender = (htmlData?.isEmpty == false)
+                }
+
+            case .plainText(let plain):
+                isCodeSurface = false
+                initialAttributed = renderSafeTextPreview(
+                    plain,
+                    style: .plainText,
+                    isDark: isDark
+                )
+                needsAsyncRichRender = false
+            }
         }
 
         currentIsCodeSurface = isCodeSurface
@@ -532,9 +953,76 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
                 fallbackText: fallbackText,
                 isDark: isDark
             )
+        } else if needsAsyncJSONPrettyPrint {
+            scheduleAsyncJSONPrettyPrint(item: item, rawText: fullText, originalMode: contentMode)
         }
 
         return container
+    }
+
+    /// Formats a large JSON candidate on `jsonFormatQueue` and applies the highlighted result on `@MainActor`
+    /// only when `renderGeneration` still matches the active preview item.
+    /// When parsing fails on a non-JSON payload, cleanly replaces the formatting placeholder with a safe raw preview.
+    /// - Parameters:
+    ///   - item: Active clipboard item used to refresh header badge labels on fallback.
+    ///   - rawText: Complete unformatted original text.
+    ///   - originalMode: Content mode resolved prior to background JSON validation.
+    private func scheduleAsyncJSONPrettyPrint(
+        item: ClipboardItem,
+        rawText: String,
+        originalMode: PreviewContentMode
+    ) {
+        renderGeneration &+= 1
+        let expectedGeneration = renderGeneration
+        Self.jsonFormatQueue.async { [weak self] in
+            let formatted = Self.prettyPrintedJSONIfValid(rawText, maxBytes: Self.jsonAsyncPrettyByteLimit)
+            let fallbackLanguage: String?
+            if !formatted.didPrettyPrint, case .code = originalMode {
+                let sample = Self.safeUTF8Prefix(rawText, maxBytes: Self.classificationSampleByteLimit)
+                fallbackLanguage = ContentClassifier.detectCodeLanguage(sample)
+            } else {
+                fallbackLanguage = nil
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self, self.renderGeneration == expectedGeneration else { return }
+                self.pendingAsyncJSONRawText = nil
+                guard let textView = self.currentTextView, let panel = self.customPanel else { return }
+                let nowDark = panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+                if formatted.didPrettyPrint {
+                    let prettyText = formatted.text
+                    self.currentContentMode = .code(text: prettyText, language: "json")
+                    self.currentIsCodeSurface = true
+                    self.headerBadgeLabel?.stringValue = "JSON"
+                    panel.effectiveAppearance.performAsCurrentDrawingAppearance {
+                        self.applySurfaceStyling(to: textView, isCodeSurface: true, isDark: nowDark)
+                    }
+                    let rendered = self.renderSafeTextPreview(
+                        prettyText,
+                        style: .code(language: "json"),
+                        isDark: nowDark
+                    )
+                    textView.textStorage?.setAttributedString(rendered)
+                    return
+                }
+
+                // Candidate looked like `{...}` / `[...]` but was not valid JSON; replace the placeholder with a safe raw view.
+                let resolvedFallbackMode: PreviewContentMode
+                let fallbackStyle: SafeTextRenderStyle
+                if case .code = originalMode {
+                    resolvedFallbackMode = .code(text: rawText, language: fallbackLanguage)
+                    fallbackStyle = .code(language: fallbackLanguage)
+                } else {
+                    resolvedFallbackMode = originalMode
+                    fallbackStyle = .plainText
+                }
+                self.currentContentMode = resolvedFallbackMode
+                self.headerBadgeLabel?.stringValue = self.headerBadgeTitle(for: item, contentMode: resolvedFallbackMode)
+                let rendered = self.renderSafeTextPreview(rawText, style: fallbackStyle, isDark: nowDark)
+                textView.textStorage?.setAttributedString(rendered)
+            }
+        }
     }
 
     private func scheduleAsyncRichRender(
@@ -573,19 +1061,137 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
         }
 
         guard let textView = currentTextView else { return }
+        if let pendingRaw = pendingAsyncJSONRawText {
+            // Re-tint only the bounded placeholder without touching `renderGeneration` so the in-flight JSON format completes normally.
+            let placeholder = buildAsyncJSONPlaceholderAttributedString(
+                rawText: pendingRaw,
+                isCodeSurface: currentIsCodeSurface,
+                isDark: isDark
+            )
+            textView.textStorage?.setAttributedString(placeholder)
+            return
+        }
+
         switch contentMode {
         case .code(let codeText, let language):
-            let rendered = RichPreviewRenderer.shared.renderCode(codeText, language: language, isDark: isDark, fontSize: 12.5)
+            let rendered = renderSafeTextPreview(codeText, style: .code(language: language), isDark: isDark)
             textView.textStorage?.setAttributedString(rendered)
         case .markdown(let mdText):
-            let rendered = RichPreviewRenderer.shared.renderMarkdown(mdText, isDark: isDark, fontSize: 13)
+            let rendered = renderSafeTextPreview(mdText, style: .markdown, isDark: isDark)
             textView.textStorage?.setAttributedString(rendered)
         case .richText(let rtfData, let htmlData, let fallbackText):
             scheduleAsyncRichRender(rtfData: rtfData, htmlData: htmlData, fallbackText: fallbackText, isDark: isDark)
         case .plainText(let plain):
-            let rendered = RichPreviewRenderer.shared.renderPlainText(plain, isDark: isDark, fontSize: 13)
+            let rendered = renderSafeTextPreview(plain, style: .plainText, isDark: isDark)
             textView.textStorage?.setAttributedString(rendered)
         }
+    }
+
+    /// Builds a bounded 16 KB placeholder preview with a bilingual status line while large JSON formats off the main thread.
+    /// - Parameters:
+    ///   - rawText: Original full text awaiting background JSON pretty-printing.
+    ///   - isCodeSurface: Whether to style the prefix using monospaced JSON syntax highlighting or plain body text.
+    ///   - isDark: Active appearance polarity.
+    /// - Returns: Styled attributed placeholder safe for immediate soft-wrapping in `NSTextView`.
+    private func buildAsyncJSONPlaceholderAttributedString(
+        rawText: String,
+        isCodeSurface: Bool,
+        isDark: Bool
+    ) -> NSAttributedString {
+        let snippet = Self.safeUTF8Prefix(rawText, maxBytes: Self.asyncJSONPlaceholderByteLimit)
+        let prefix: NSAttributedString
+        if isCodeSurface {
+            prefix = RichPreviewRenderer.shared.renderCode(snippet, language: "json", isDark: isDark, fontSize: 12.5)
+        } else {
+            prefix = RichPreviewRenderer.shared.renderPlainText(snippet, isDark: isDark, fontSize: 13)
+        }
+        let sizeLabel = Theme.formatBytes(Int64(rawText.utf8.count))
+        let notice = L10n.text(
+            "… Formatting JSON (\(sizeLabel))…",
+            zh: "… 正在后台格式化 JSON（\(sizeLabel)）…"
+        )
+        return Self.appendingPreviewNotice(to: prefix, notice: notice, isDark: isDark)
+    }
+
+    /// Renders text for `NSTextView`, automatically truncating oversized payloads or texts containing
+    /// ultra-long unbroken lines (`> 64 KB`) to a safe 16 KB prefix with a bilingual notice.
+    /// Never alters `currentCopyText`; Copy and Paste always preserve the 100% full original payload.
+    /// - Parameters:
+    ///   - text: Full text candidate to preview.
+    ///   - style: Rendering style (`.code`, `.markdown`, or `.plainText`).
+    ///   - isDark: Active appearance polarity.
+    /// - Returns: Styled attributed string guaranteed safe against CoreText single-line soft-wrap stalls.
+    private func renderSafeTextPreview(
+        _ text: String,
+        style: SafeTextRenderStyle,
+        isDark: Bool
+    ) -> NSAttributedString {
+        guard Self.requiresPreviewTruncation(text) else {
+            return renderStyledText(text, style: style, isDark: isDark)
+        }
+
+        let snippet = Self.safeUTF8Prefix(text, maxBytes: Self.truncatedPreviewByteLimit)
+        let prefix = renderStyledText(snippet, style: style, isDark: isDark)
+        let sizeLabel = Theme.formatBytes(Int64(text.utf8.count))
+        let notice = L10n.text(
+            "… Content is too long (\(sizeLabel)); previewing the beginning only. Copy and Paste still preserve the full original text.",
+            zh: "… 内容过长（\(sizeLabel)），仅预览前段；复制/粘贴仍保留完整原文。"
+        )
+        return Self.appendingPreviewNotice(to: prefix, notice: notice, isDark: isDark)
+    }
+
+    /// Dispatches a text string to the appropriate `RichPreviewRenderer` method for `style`.
+    /// - Parameters:
+    ///   - text: Text to render.
+    ///   - style: Target rendering style.
+    ///   - isDark: Active appearance polarity.
+    /// - Returns: Rendered attributed string.
+    private func renderStyledText(
+        _ text: String,
+        style: SafeTextRenderStyle,
+        isDark: Bool
+    ) -> NSAttributedString {
+        switch style {
+        case .code(let language):
+            return RichPreviewRenderer.shared.renderCode(text, language: language, isDark: isDark, fontSize: 12.5)
+        case .markdown:
+            return RichPreviewRenderer.shared.renderMarkdown(text, isDark: isDark, fontSize: 13)
+        case .plainText:
+            return RichPreviewRenderer.shared.renderPlainText(text, isDark: isDark, fontSize: 13)
+        }
+    }
+
+    /// Appends a muted bilingual status or truncation notice line beneath a rendered preview prefix.
+    /// - Parameters:
+    ///   - prefix: Rendered attributed prefix snippet.
+    ///   - notice: Localized notice line to append.
+    ///   - isDark: Active appearance polarity.
+    /// - Returns: Combined attributed string with `notice` on a separate paragraph.
+    private static func appendingPreviewNotice(
+        to prefix: NSAttributedString,
+        notice: String,
+        isDark: Bool
+    ) -> NSAttributedString {
+        let combined = NSMutableAttributedString(attributedString: prefix)
+        let noticeParagraph = NSMutableParagraphStyle()
+        noticeParagraph.lineSpacing = 3
+        noticeParagraph.paragraphSpacingBefore = 8
+        noticeParagraph.lineBreakMode = .byWordWrapping
+
+        let noticeColor = isDark
+            ? NSColor(srgbRed: 0.655, green: 0.690, blue: 0.745, alpha: 1.0)
+            : NSColor(srgbRed: 0.361, green: 0.392, blue: 0.435, alpha: 1.0)
+
+        let suffix = NSAttributedString(
+            string: "\n\n\(notice)",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: noticeColor,
+                .paragraphStyle: noticeParagraph
+            ]
+        )
+        combined.append(suffix)
+        return combined
     }
 
     private func buildDomainPillView(domain: String) -> NSView {
@@ -741,24 +1347,34 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
     }
 
     private func buildFooterView() -> NSView {
+        let pasteButton = NSButton(title: L10n.text("Paste", zh: "粘贴"), target: self, action: #selector(handlePasteClicked))
+        pasteButton.bezelStyle = .rounded
+        pasteButton.keyEquivalent = "\r"
+        pasteButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         let copyButton = NSButton(title: L10n.text("Copy", zh: "复制"), target: self, action: #selector(handleCopyClicked))
         copyButton.bezelStyle = .rounded
+        copyButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         copyButtonRef = copyButton
 
-        var leadingViews: [NSView] = [copyButton]
+        var leadingViews: [NSView] = [pasteButton, copyButton]
         if currentLinkURL != nil {
             let openButton = NSButton(title: L10n.text("Open URL", zh: "打开链接"), target: self, action: #selector(handleOpenURLClicked))
             openButton.bezelStyle = .rounded
+            openButton.setContentCompressionResistancePriority(.required, for: .horizontal)
             leadingViews.append(openButton)
         }
 
-        let hintLabel = NSTextField(labelWithString: L10n.text("Space / Esc to close", zh: "空格 / Esc 关闭"))
+        let hintLabel = NSTextField(labelWithString: L10n.text("←/→ Step · ↩ Paste · Space/Esc Close", zh: "←/→ 切换 · ↩ 粘贴 · 空格/Esc 关闭"))
         hintLabel.font = .systemFont(ofSize: 11, weight: .regular)
         hintLabel.textColor = .tertiaryLabelColor
+        hintLabel.lineBreakMode = .byTruncatingTail
+        hintLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let closeButton = NSButton(title: L10n.text("Close", zh: "关闭"), target: self, action: #selector(handleCloseClicked))
         closeButton.bezelStyle = .rounded
         closeButton.keyEquivalent = "\u{1b}"
+        closeButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let row = NSStackView(views: leadingViews + [NSView(), hintLabel, closeButton])
         row.orientation = .horizontal
@@ -774,10 +1390,93 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
         return ContentClassifier.parseColor(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    private func prettyPrintedJSONIfValid(_ raw: String) -> (text: String, didPrettyPrint: Bool) {
+    /// Returns a prefix of `text` whose UTF-8 byte length does not exceed `maxBytes`,
+    /// aligned cleanly on a Swift `Character` (extended grapheme cluster) boundary without scanning the full string.
+    /// - Parameters:
+    ///   - text: Source string to truncate.
+    ///   - maxBytes: Maximum UTF-8 byte budget for the returned prefix.
+    /// - Returns: Prefix string guaranteed valid UTF-8 and <= `maxBytes` bytes, or `text` unchanged when already within limit.
+    private nonisolated static func safeUTF8Prefix(_ text: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        let utf8 = text.utf8
+        guard utf8.count > maxBytes else { return text }
+
+        var boundary = utf8.index(utf8.startIndex, offsetBy: maxBytes)
+        // Step back until `boundary` aligns on a valid `Character` boundary so multi-byte UTF-8 and grapheme clusters stay intact.
+        while boundary > text.startIndex, boundary.samePosition(in: text) == nil {
+            boundary = utf8.index(before: boundary)
+        }
+        return String(text[..<boundary])
+    }
+
+    /// Detects whether rendering `text` in full inside a soft-wrapping `NSTextView` would stall CoreText layout,
+    /// either because total UTF-8 size exceeds `fullPreviewByteLimit` or because any unbroken line exceeds `longSingleLineByteThreshold`.
+    /// - Parameter text: Candidate string to display in the preview text view.
+    /// - Returns: `true` when the text should be truncated to a safe preview prefix with a bilingual notice.
+    private nonisolated static func requiresPreviewTruncation(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        if utf8.count > fullPreviewByteLimit {
+            return true
+        }
+        var currentLineBytes = 0
+        for byte in utf8 {
+            if byte == 0x0A || byte == 0x0D { // '\n' or '\r' starts a new CoreText paragraph.
+                currentLineBytes = 0
+            } else {
+                currentLineBytes &+= 1
+                if currentLineBytes > longSingleLineByteThreshold {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Scans leading and trailing UTF-8 bytes without allocating a trimmed copy to check whether
+    /// `raw` is enclosed by matching `{...}` or `[...]` JSON container delimiters.
+    /// - Parameter raw: Raw text candidate.
+    /// - Returns: `true` when the first and last non-whitespace UTF-8 bytes form a matching JSON container pair.
+    private nonisolated static func looksLikeJSONContainer(_ raw: String) -> Bool {
+        let utf8 = raw.utf8
+        var opening: UInt8?
+        for byte in utf8 {
+            switch byte {
+            case 0x20, 0x09, 0x0A, 0x0D:
+                continue
+            case UInt8(ascii: "{"), UInt8(ascii: "["):
+                opening = byte
+            default:
+                return false
+            }
+            break
+        }
+        guard let opening else { return false }
+        let expectedClosing: UInt8 = (opening == UInt8(ascii: "{")) ? UInt8(ascii: "}") : UInt8(ascii: "]")
+        for byte in utf8.reversed() {
+            switch byte {
+            case 0x20, 0x09, 0x0A, 0x0D:
+                continue
+            default:
+                return byte == expectedClosing
+            }
+        }
+        return false
+    }
+
+    /// Pretty-prints `raw` when it is valid JSON whose UTF-8 byte length does not exceed `maxBytes`.
+    /// - Parameters:
+    ///   - raw: Raw text candidate.
+    ///   - maxBytes: Upper UTF-8 byte limit before skipping JSON parsing.
+    /// - Returns: Tuple of output text and whether JSON formatting was performed.
+    private nonisolated static func prettyPrintedJSONIfValid(
+        _ raw: String,
+        maxBytes: Int = jsonSyncPrettyByteLimit
+    ) -> (text: String, didPrettyPrint: Bool) {
+        guard raw.utf8.count <= maxBytes, looksLikeJSONContainer(raw) else {
+            return (raw, false)
+        }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("{") || trimmed.hasPrefix("["),
-              let data = trimmed.data(using: .utf8),
+        guard let data = trimmed.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data, options: []),
               JSONSerialization.isValidJSONObject(object),
               let prettyData = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
@@ -788,9 +1487,10 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
     }
 
     private func copyStringToPasteboard(_ value: String) {
-        let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(value, forType: .string)
+        // Synchronize the watcher immediately so internal copies and color conversions never re-enter history.
+        watcher?.recordExpectedChangeCount(pasteboard.changeCount)
     }
 
     private func makeDivider() -> NSView {
@@ -799,6 +1499,11 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
     }
 
     // MARK: - Actions
+
+    @objc private func handlePasteClicked() {
+        let plainTextOnly = NSEvent.modifierFlags.contains(.shift)
+        triggerPaste(plainTextOnly: plainTextOnly)
+    }
 
     @objc private func handleCopyClicked() {
         guard let text = currentCopyText else { return }
@@ -818,26 +1523,89 @@ public final class QuickLookController: NSObject, @preconcurrency QLPreviewPanel
     }
 
     @objc private func handleCloseClicked() {
-        close()
+        dismissByUser()
     }
 }
 
-/// Floating inspector panel closing cleanly on Escape or Space.
+/// Floating inspector panel intercepting Quick Look navigation, paste, and dismissal shortcuts
+/// ahead of `NSTextView` scrolling while preserving standard Command editing shortcuts (`⌘C`/`⌘A`/`⌘W`).
 private final class PreviewFloatingPanel: NSPanel {
     var onDismissRequested: (() -> Void)?
+    var onPasteRequested: ((Bool) -> Void)?
+    var onStepRequested: ((Int) -> Bool)?
 
     override var canBecomeKey: Bool { true }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, handleInterceptedKeyDown(event) {
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: event) {
+            return true
+        }
+        return StandardMainMenu.forwardKeyEquivalentIfInactive(event)
+    }
 
     override func cancelOperation(_ sender: Any?) {
         onDismissRequested?()
     }
 
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 || event.keyCode == 49 {
-            onDismissRequested?()
-            return
+    private var isFirstResponderEditableText: Bool {
+        guard let text = firstResponder as? NSText else { return false }
+        return text.isEditable
+    }
+
+    private var hasActiveTextSelection: Bool {
+        if let textView = firstResponder as? NSTextView {
+            return textView.selectedRanges.contains { $0.rangeValue.length > 0 }
         }
-        super.keyDown(with: event)
+        if let text = firstResponder as? NSText {
+            return text.selectedRange.length > 0
+        }
+        return false
+    }
+
+    private func handleInterceptedKeyDown(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+
+        switch event.keyCode {
+        case 53: // Escape always dismisses the preview panel.
+            if mods.isEmpty {
+                onDismissRequested?()
+                return true
+            }
+
+        case 49: // Space dismisses whenever no text range is actively selected and no editable field is focused.
+            if mods.isEmpty && !hasActiveTextSelection && !isFirstResponderEditableText {
+                onDismissRequested?()
+                return true
+            }
+
+        case 36, 76: // Return / ⇧Return / ⌘Return / ⌘⇧Return pastes directly and closes preview.
+            let allowedMods = mods.isEmpty || mods == .shift || mods == .command || mods == [.command, .shift]
+            if allowedMods && (!isFirstResponderEditableText || mods.contains(.command)) {
+                onPasteRequested?(mods.contains(.shift))
+                return true
+            }
+
+        case 123, 124: // Left / Right arrows step selection when no text is selected, or anytime with ⌘.
+            let delta = (event.keyCode == 123) ? -1 : 1
+            if mods == .command {
+                return onStepRequested?(delta) ?? false
+            }
+            if mods.isEmpty && !hasActiveTextSelection && !isFirstResponderEditableText {
+                return onStepRequested?(delta) ?? false
+            }
+
+        default:
+            break
+        }
+
+        return false
     }
 }
 
@@ -845,6 +1613,18 @@ private final class PreviewFloatingPanel: NSPanel {
 private final class AppearanceAwareVisualEffectView: NSVisualEffectView {
     var onAppearanceChanged: ((NSAppearance) -> Void)?
     private var lastIsDark: Bool?
+
+    /// Creates a visual effect view pre-seeded with the initial appearance polarity to avoid redundant initial re-renders.
+    /// - Parameter initialIsDark: Initial dark-mode polarity already used to build subviews.
+    init(initialIsDark: Bool) {
+        self.lastIsDark = initialIsDark
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()

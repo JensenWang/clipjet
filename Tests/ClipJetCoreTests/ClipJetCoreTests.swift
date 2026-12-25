@@ -868,4 +868,206 @@ final class ClipJetCoreTests: XCTestCase {
             _ = oldSafari
         }
     }
+
+    func testMonotonicRecallAcrossTwoToThreeCharBoundary() throws {
+        let hotStore = try makeStore(subdirectory: "mono-hot", hotIndexCapacity: 500)
+        let coldStore = try makeStore(subdirectory: "mono-cold", hotIndexCapacity: 1)
+
+        let payloads = [
+            "func getAuthToken(for user: String) -> String { return user }",
+            "let refresh_token_cache = [String: String]()",
+            "const target = \"toaster_oven\"",
+            "排查记录：剪贴板历史搜索单调性验证",
+            "unrelated swift snippet without match"
+        ]
+
+        let baseTime = Date(timeIntervalSince1970: 1_700_100_000)
+        for store in [hotStore, coldStore] {
+            for (idx, text) in payloads.enumerated() {
+                _ = try store.capture(
+                    CapturedPayload(plainText: text, copiedAt: baseTime.addingTimeInterval(Double(idx * 10))),
+                    appendToStackIfEnabled: false
+                )
+            }
+            store.flushPendingWrites()
+        }
+
+        // Progressive ASCII infix queries on camelCase (`getAuthToken`) must stay strictly monotonic.
+        let progressiveASCII = ["t", "to", "tok", "toke", "token"]
+        for store in [hotStore, coldStore] {
+            var previousIDs: Set<Int64>?
+            for term in progressiveASCII {
+                let hits = store.search(SearchQuery(text: term, limit: 50))
+                let ids = Set(hits.map(\.id))
+                XCTAssertTrue(
+                    hits.contains(where: { $0.preview.contains("getAuthToken") }),
+                    "Expected 'getAuthToken' to match query '\(term)'"
+                )
+                if let prev = previousIDs {
+                    XCTAssertTrue(
+                        ids.isSubset(of: prev),
+                        "Expected results for '\(term)' to be a subset of the shorter prefix query"
+                    )
+                }
+                previousIDs = ids
+            }
+
+            // Progressive CJK substring queries stay strictly monotonic across the 2->3 char boundary too.
+            let progressiveCJK = ["剪", "剪贴", "剪贴板"]
+            var prevCJK: Set<Int64>?
+            for term in progressiveCJK {
+                let hits = store.search(SearchQuery(text: term, limit: 50))
+                let ids = Set(hits.map(\.id))
+                XCTAssertEqual(hits.count, 1, "Expected 1 CJK hit for '\(term)'")
+                if let prev = prevCJK {
+                    XCTAssertTrue(ids.isSubset(of: prev))
+                }
+                prevCJK = ids
+            }
+        }
+
+        // Exact order and result parity between HotIndex and SQLite FTS5/LIKE across every step.
+        for term in progressiveASCII + ["getAuthToken", "refresh_token", "剪贴", "剪贴板"] {
+            let hotPreviews = hotStore.search(SearchQuery(text: term, limit: 50)).map(\.preview)
+            let coldPreviews = coldStore.search(SearchQuery(text: term, limit: 50)).map(\.preview)
+            XCTAssertEqual(hotPreviews, coldPreviews, "HotIndex and SQLite diverged for '\(term)'")
+        }
+    }
+
+    func testOversizedTextOver64KBIndexedPrefixAndFullMaterialize() throws {
+        let hotStore = try makeStore(subdirectory: "large-hot", hotIndexCapacity: 500)
+        let coldStore = try makeStore(subdirectory: "large-cold", hotIndexCapacity: 1)
+
+        // >64KB ASCII payload with deep keyword inside first 64KB and tail marker beyond 64KB.
+        let asciiHead = String(repeating: "a", count: 50_000)
+        let asciiMid = " deepCamelCaseNeedle50KB "
+        let asciiTail = String(repeating: "b", count: 25_000) + " TAIL_MARKER_BEYOND_64KB"
+        let largeASCII = asciiHead + asciiMid + asciiTail
+        XCTAssertGreaterThan(largeASCII.utf8.count, SQLiteDatabase.maxInlineTextBytes)
+
+        // >64KB multi-byte UTF-8 payload (3-byte CJK + 4-byte emoji) straddling the 65,536-byte boundary.
+        let cjkBlock = String(repeating: "汉", count: 18_000) // 54,000 UTF-8 bytes
+        let cjkNeedle = " 边界检索关键词 "
+        let emojiTail = String(repeating: "🚀", count: 5_000) + " END_EMOJI_TAIL" // 20,000+ UTF-8 bytes
+        let largeUTF8 = cjkBlock + cjkNeedle + emojiTail
+        XCTAssertGreaterThan(largeUTF8.utf8.count, SQLiteDatabase.maxInlineTextBytes)
+
+        for store in [hotStore, coldStore] {
+            let asciiItem = try store.capture(CapturedPayload(plainText: largeASCII), appendToStackIfEnabled: false)
+            let utf8Item = try store.capture(CapturedPayload(plainText: largeUTF8), appendToStackIfEnabled: false)
+            store.flushPendingWrites()
+
+            XCTAssertNotNil(asciiItem.textBlobHash)
+            XCTAssertNotNil(utf8Item.textBlobHash)
+
+            // Search finds infix keyword deep inside first 64KB (well past 400-char preview).
+            XCTAssertEqual(store.search(SearchQuery(text: "CamelCaseNeedle")).map(\.id), [asciiItem.id])
+            XCTAssertEqual(store.search(SearchQuery(text: "边界检索关键词")).map(\.id), [utf8Item.id])
+
+            // Materialize still reads the complete unmodified text from BlobStore.
+            XCTAssertEqual(store.materialize(itemID: asciiItem.id)?.plainText, largeASCII)
+            XCTAssertEqual(store.materialize(itemID: utf8Item.id)?.plainText, largeUTF8)
+
+            // Renaming an oversized item must retain its indexed 64KB searchable prefix.
+            _ = try store.renameItem(itemID: asciiItem.id, title: "Large Log")
+            XCTAssertEqual(store.search(SearchQuery(text: "CamelCaseNeedle")).map(\.id), [asciiItem.id])
+            XCTAssertEqual(store.search(SearchQuery(text: "Large Log")).map(\.id), [asciiItem.id])
+        }
+    }
+
+    func testHotIndexRetainsFastPathAndParityWithLongAndOverflowItems() throws {
+        let hotStore = try makeStore(subdirectory: "overflow-hot", hotIndexCapacity: 500)
+        let coldStore = try makeStore(subdirectory: "overflow-cold", hotIndexCapacity: 1)
+
+        // Medium item (>400 chars preview, <= 8KB HotIndex budget) + giant item (>8KB overflow probe).
+        let mediumBody = String(repeating: "alpha ", count: 150) + "MEDIUM_DEEP_TOKEN " + String(repeating: "beta ", count: 50)
+        let giantBody = String(repeating: "gamma ", count: 2_500) + "GIANT_OVERFLOW_TOKEN " + String(repeating: "delta ", count: 200)
+        let baseTime = Date(timeIntervalSince1970: 1_700_200_000)
+
+        for store in [hotStore, coldStore] {
+            _ = try store.capture(CapturedPayload(plainText: "recent common match 1", copiedAt: baseTime.addingTimeInterval(10)), appendToStackIfEnabled: false)
+            _ = try store.capture(CapturedPayload(plainText: mediumBody + " common", copiedAt: baseTime.addingTimeInterval(20)), appendToStackIfEnabled: false)
+            _ = try store.capture(CapturedPayload(plainText: giantBody + " common", copiedAt: baseTime.addingTimeInterval(30)), appendToStackIfEnabled: false)
+            _ = try store.capture(CapturedPayload(plainText: "recent common match 2", copiedAt: baseTime.addingTimeInterval(40)), appendToStackIfEnabled: false)
+            store.flushPendingWrites()
+        }
+
+        for query in [
+            SearchQuery(text: "MEDIUM_DEEP_TOKEN", limit: 20),
+            SearchQuery(text: "GIANT_OVERFLOW_TOKEN", limit: 20),
+            SearchQuery(text: "common", limit: 2, offset: 0),
+            SearchQuery(text: "common", limit: 2, offset: 1),
+            SearchQuery(text: "common", limit: 2, offset: 2)
+        ] {
+            let hotPreviews = hotStore.search(query).map(\.preview)
+            let coldPreviews = coldStore.search(query).map(\.preview)
+            XCTAssertEqual(hotPreviews, coldPreviews, "Mismatch for query '\(query.text)' offset=\(query.offset) limit=\(query.limit)")
+        }
+    }
+
+    func testFirstLaunchFlagAndDefaultStackHotkeyCompatibility() throws {
+        // Brand-new default shortcut avoids Chrome DevTools / VS Code Cmd+Shift+C conflict.
+        XCTAssertEqual(HotkeyChord.defaultStackToggle.keyCode, 8)
+        XCTAssertEqual(HotkeyChord.defaultStackToggle.carbonModifiers, 0x0100 | 0x0200 | 0x0800)
+        XCTAssertEqual(HotkeyChord.defaultStackToggle.displayString, "⌘⌥⇧C")
+        XCTAssertEqual(AppSettings().stackHotkey, .defaultStackToggle)
+
+        // Fresh directory reports isFirstLaunch == true; reopening reports false.
+        let freshDir = tempDirectory.appendingPathComponent("first-launch", isDirectory: true)
+        let firstStore = try ClipJetStore(storageDirectory: freshDir, hotIndexCapacity: 50, asynchronousPersistence: false)
+        XCTAssertTrue(firstStore.isFirstLaunch)
+        XCTAssertEqual(firstStore.settings().stackHotkey, .defaultStackToggle)
+
+        let secondStore = try ClipJetStore(storageDirectory: freshDir, hotIndexCapacity: 50, asynchronousPersistence: false)
+        XCTAssertFalse(secondStore.isFirstLaunch)
+
+        // Pre-existing settings.json with legacy Cmd+Shift+C must deserialize without breaking user overrides.
+        let legacyDir = tempDirectory.appendingPathComponent("legacy-settings", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        let legacyJSON = """
+        {
+          "stackHotkey": {
+            "keyCode": 8,
+            "carbonModifiers": 768,
+            "displayString": "⌘⇧C"
+          }
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: legacyDir.appendingPathComponent("settings.json"))
+
+        let legacyStore = try ClipJetStore(storageDirectory: legacyDir, hotIndexCapacity: 50, asynchronousPersistence: false)
+        XCTAssertFalse(legacyStore.isFirstLaunch)
+        XCTAssertEqual(legacyStore.settings().stackHotkey.displayString, "⌘⇧C")
+        XCTAssertEqual(legacyStore.settings().stackHotkey.carbonModifiers, 0x0100 | 0x0200)
+        XCTAssertEqual(legacyStore.settings().shelfHotkey, .defaultShelf)
+        XCTAssertEqual(legacyStore.settings().shelfScreenMode, .mouse)
+    }
+
+    /// Verifies `ShelfScreenMode` defaults, Codable round-trip, and fallback for legacy `settings.json` files.
+    func testShelfScreenModeDefaultsAndLegacyJSONCompatibility() throws {
+        // Default configuration positions the shelf on the screen containing the mouse cursor.
+        XCTAssertEqual(ShelfScreenMode.allCases, [.mouse, .focusedWindow])
+        XCTAssertFalse(ShelfScreenMode.mouse.displayName.isEmpty)
+        XCTAssertFalse(ShelfScreenMode.focusedWindow.displayName.isEmpty)
+        XCTAssertEqual(AppSettings().shelfScreenMode, .mouse)
+
+        // Explicit `.focusedWindow` persists cleanly across JSON encode/decode.
+        var custom = AppSettings()
+        custom.shelfScreenMode = .focusedWindow
+        let encoded = try JSONEncoder().encode(custom)
+        let roundTripped = try JSONDecoder().decode(AppSettings.self, from: encoded)
+        XCTAssertEqual(roundTripped.shelfScreenMode, .focusedWindow)
+
+        // Legacy JSON missing `shelfScreenMode` decodes without error and falls back to `.mouse`.
+        let legacyJSON = """
+        {
+          "shelfEdge": "top",
+          "language": "zhHans"
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.shelfEdge, .top)
+        XCTAssertEqual(decodedLegacy.language, .zhHans)
+        XCTAssertEqual(decodedLegacy.shelfScreenMode, .mouse)
+    }
 }

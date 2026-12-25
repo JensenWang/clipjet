@@ -102,6 +102,14 @@ public enum L10n {
         }
     }
 
+    /// Localized display label for multi-monitor shelf screen selection modes.
+    public static func label(for screenMode: ShelfScreenMode) -> String {
+        switch screenMode {
+        case .mouse: return text("Follow Mouse", zh: "跟随鼠标")
+        case .focusedWindow: return text("Active Window Screen", zh: "当前焦点窗口所在屏")
+        }
+    }
+
     /// Localized display label for card size presets.
     public static func label(for preset: CardSizePreset) -> String {
         switch preset {

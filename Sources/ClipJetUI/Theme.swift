@@ -15,6 +15,15 @@ public enum Theme {
     /// Horizontal inset before the first card and after the last card.
     public static let stripHorizontalPadding: CGFloat = 18
 
+    // MARK: - Window Z-Order Hierarchy
+
+    /// Window level for the non-activating shelf drawer (above regular app windows and Dock).
+    public static let shelfWindowLevel: NSWindow.Level = .statusBar
+    /// Window level for auxiliary floating panels (Quick Look, Paste Stack) strictly above the shelf.
+    public static let auxiliaryPanelWindowLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+    /// Window level for transient global toast HUDs strictly above both the shelf and auxiliary panels.
+    public static let toastWindowLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+
     // MARK: - Dynamic Surface & Chrome Colors
 
     /// Card body background adapting automatically between crisp ceramic light and obsidian dark appearances.

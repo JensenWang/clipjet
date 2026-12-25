@@ -78,7 +78,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
     /// Inserts a new item or bumps an existing duplicate matching `content_hash`.
     /// - Parameters:
     ///   - item: Item metadata to insert or refresh.
-    ///   - fullText: Optional full plain text (stored inline when `<= 65_536` UTF-8 bytes).
+    ///   - fullText: Optional full plain text (first `maxInlineTextBytes` UTF-8 bytes stored inline).
     ///   - imageExtension: Optional image blob file extension (e.g. `"png"`).
     ///   - preserveMetadataOnConflict: When `true` (used by backup import), retains imported timestamps and copy count.
     /// - Returns: Hydrated `ClipboardItem` and whether an existing duplicate row was updated.
@@ -88,6 +88,29 @@ public final class SQLiteDatabase: @unchecked Sendable {
         imageExtension: String?,
         preserveMetadataOnConflict: Bool = false
     ) throws -> (item: ClipboardItem, wasDuplicate: Bool) {
+        let result = try upsertItemWithSearchLower(
+            item,
+            fullText: fullText,
+            imageExtension: imageExtension,
+            preserveMetadataOnConflict: preserveMetadataOnConflict
+        )
+        return (result.item, result.wasDuplicate)
+    }
+
+    /// Inserts or updates an item and returns its persisted `search_lower` value so `HotIndex`
+    /// can index medium-length entries directly without re-querying SQLite.
+    /// - Parameters:
+    ///   - item: Item metadata to insert or refresh.
+    ///   - fullText: Optional full plain text (first `maxInlineTextBytes` UTF-8 bytes stored inline).
+    ///   - imageExtension: Optional image blob file extension (e.g. `"png"`).
+    ///   - preserveMetadataOnConflict: When `true`, retains imported timestamps and copy count.
+    /// - Returns: Hydrated item, duplicate flag, and active `search_lower` string.
+    func upsertItemWithSearchLower(
+        _ item: ClipboardItem,
+        fullText: String?,
+        imageExtension: String?,
+        preserveMetadataOnConflict: Bool = false
+    ) throws -> (item: ClipboardItem, wasDuplicate: Bool, searchLower: String) {
         lock.lock()
         defer { lock.unlock() }
         return try upsertItemLocked(
@@ -210,6 +233,41 @@ public final class SQLiteDatabase: @unchecked Sendable {
         return collectHydratedItemsLocked(stmt)
     }
 
+    /// Fetches the newest `limit` items unioned with any older pinned items along with `search_lower`
+    /// payloads that fit within `maxSearchBytes`, allowing `HotIndex` to answer text searches in memory.
+    /// - Parameters:
+    ///   - limit: Target recent window size.
+    ///   - maxSearchBytes: Maximum UTF-8 byte length of `search_lower` to load into memory per item.
+    /// - Returns: Deduplicated hydration tuples ordered by `last_copied_at DESC, id DESC`.
+    func fetchHydrationEntries(
+        limit: Int,
+        maxSearchBytes: Int = HotIndex.maxEntrySearchBytes
+    ) -> [(item: ClipboardItem, searchLower: String?, hasUnindexedTail: Bool)] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let sql = """
+        SELECT \(Self.itemColumns),
+               CASE WHEN LENGTH(CAST(items.search_lower AS BLOB)) <= ? THEN items.search_lower ELSE NULL END,
+               CASE WHEN LENGTH(CAST(items.search_lower AS BLOB)) > ? THEN 1 ELSE 0 END
+        FROM items
+        WHERE id IN (
+            SELECT id FROM (
+                SELECT id FROM items ORDER BY last_copied_at DESC, id DESC LIMIT ?
+            )
+            UNION
+            SELECT item_id FROM pinboard_items
+        )
+        ORDER BY last_copied_at DESC, id DESC;
+        """
+        guard let stmt = try? prepareLocked(sql) else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, Int64(maxSearchBytes))
+        sqlite3_bind_int64(stmt, 2, Int64(maxSearchBytes))
+        sqlite3_bind_int64(stmt, 3, Int64(max(0, limit)))
+        return collectHydratedItemsWithSearchBlobLocked(stmt)
+    }
+
     /// Fetches all stored items ordered oldest-first for portable backup export.
     /// - Returns: Complete list of hydrated items.
     public func fetchAllItemsForBackup() -> [ClipboardItem] {
@@ -222,18 +280,40 @@ public final class SQLiteDatabase: @unchecked Sendable {
         return collectHydratedItemsLocked(stmt)
     }
 
-    /// Searches items using FTS5 prefix matching for ASCII word terms and `LIKE` fallback for CJK/short/symbol terms.
+    /// Searches items using FTS5 trigram substring matching for terms with `>= 3` Unicode scalars
+    /// (covering camelCase/snake_case infixes, symbols, and CJK substrings uniformly) and `LIKE`
+    /// matching on `search_lower` for shorter terms (`< 3` scalars), guaranteeing monotonic recall.
     /// - Parameters:
     ///   - query: Structured search query with text and facet filters.
     ///   - now: Reference timestamp used to resolve relative date filters.
     /// - Returns: Matching hydrated items ordered by `last_copied_at DESC, id DESC`.
     public func search(_ query: SearchQuery, now: Date = Date()) -> [ClipboardItem] {
+        search(query, restrictedToItemIDs: nil, now: now)
+    }
+
+    /// Executes `query` against either the full table or a bounded set of candidate item IDs
+    /// (used by `ClipJetStore` to probe `HotIndex` oversized overflow candidates via primary key lookup).
+    /// - Parameters:
+    ///   - query: Structured search query with text and facet filters.
+    ///   - restrictedToItemIDs: Optional candidate row IDs to restrict evaluation to.
+    ///   - now: Reference timestamp used to resolve relative date filters.
+    /// - Returns: Matching hydrated items ordered by `last_copied_at DESC, id DESC`.
+    func search(_ query: SearchQuery, restrictedToItemIDs: [Int64]?, now: Date = Date()) -> [ClipboardItem] {
         guard query.limit > 0, query.offset >= 0 else { return [] }
+        if let restrictedToItemIDs, restrictedToItemIDs.isEmpty { return [] }
         lock.lock()
         defer { lock.unlock() }
 
         var clauses: [String] = []
         var bindings: [SQLBinding] = []
+
+        if let restrictedToItemIDs {
+            let placeholders = Array(repeating: "?", count: restrictedToItemIDs.count).joined(separator: ",")
+            clauses.append("items.id IN (\(placeholders))")
+            for id in restrictedToItemIDs {
+                bindings.append(.int64(id))
+            }
+        }
 
         // Drive pinboard-scoped queries from pinboard_items via IN so SQLite probes only pinned rows by rowid
         // instead of scanning all items with a correlated EXISTS check.
@@ -281,29 +361,40 @@ public final class SQLiteDatabase: @unchecked Sendable {
             }
         }
 
-        let rawTerms = query.text
+        let lowerTerms = query.text
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
+            .map { $0.lowercased() }
 
-        var ftsTerms: [String] = []
-        var likeTerms: [String] = []
-        for term in rawTerms {
-            // Route pure ASCII word tokens >= 3 chars to FTS5; CJK, short terms, and symbols use LIKE for exactness.
-            if term.count >= 3 && term.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
-                ftsTerms.append("\"\(term.lowercased())\"*")
-            } else {
-                likeTerms.append(term.lowercased())
+        if restrictedToItemIDs != nil {
+            // Candidate rowids are already narrowed to a small primary-key set; evaluate LIKE directly
+            // to avoid intersecting a potentially large FTS5 posting list for common terms.
+            for term in lowerTerms {
+                clauses.append("items.search_lower LIKE ? ESCAPE '\\'")
+                bindings.append(.text("%\(escapeLike(term))%"))
             }
-        }
+        } else {
+            var ftsPhrases: [String] = []
+            var likeTerms: [String] = []
+            for term in lowerTerms {
+                // FTS5 `trigram case_sensitive 1` on pre-lowercased `search_lower` matches exact substrings
+                // identically to LIKE for any term with >= 3 Unicode scalars, eliminating the 2->3 char cliff.
+                if term.unicodeScalars.count >= 3 && !term.unicodeScalars.contains("\0") {
+                    let escapedPhrase = term.replacingOccurrences(of: "\"", with: "\"\"")
+                    ftsPhrases.append("\"\(escapedPhrase)\"")
+                } else {
+                    likeTerms.append(term)
+                }
+            }
 
-        if !ftsTerms.isEmpty {
-            clauses.append("items.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)")
-            bindings.append(.text(ftsTerms.joined(separator: " AND ")))
-        }
-        for term in likeTerms {
-            clauses.append("items.search_lower LIKE ? ESCAPE '\\'")
-            bindings.append(.text("%\(escapeLike(term))%"))
+            if !ftsPhrases.isEmpty {
+                clauses.append("items.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)")
+                bindings.append(.text(ftsPhrases.joined(separator: " AND ")))
+            }
+            for term in likeTerms {
+                clauses.append("items.search_lower LIKE ? ESCAPE '\\'")
+                bindings.append(.text("%\(escapeLike(term))%"))
+            }
         }
 
         let whereClause = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
@@ -379,6 +470,31 @@ public final class SQLiteDatabase: @unchecked Sendable {
         newCharCount: Int,
         newByteSize: Int64
     ) throws -> ClipboardItem {
+        try updateItemTextWithSearchLower(
+            itemID: itemID,
+            newContentHash: newContentHash,
+            newType: newType,
+            newPreview: newPreview,
+            newFullText: newFullText,
+            newTextBlobHash: newTextBlobHash,
+            newColorHex: newColorHex,
+            newCharCount: newCharCount,
+            newByteSize: newByteSize
+        ).item
+    }
+
+    /// Replaces an item's text content and returns both the updated item and its computed `search_lower`.
+    func updateItemTextWithSearchLower(
+        itemID: Int64,
+        newContentHash: String,
+        newType: ClipboardItemType,
+        newPreview: String,
+        newFullText: String?,
+        newTextBlobHash: String?,
+        newColorHex: String?,
+        newCharCount: Int,
+        newByteSize: Int64
+    ) throws -> (item: ClipboardItem, searchLower: String) {
         lock.lock()
         defer { lock.unlock() }
 
@@ -395,16 +511,16 @@ public final class SQLiteDatabase: @unchecked Sendable {
             throw ClipJetError.invalidInput("Another clipboard item already has identical content.")
         }
 
+        let inlineText = Self.inlineTextOrNil(newFullText)
         let searchLower = Self.buildSearchLower(
             title: existing.title,
             preview: newPreview,
-            fullText: newFullText,
+            inlineText: inlineText,
             filePaths: existing.filePaths,
             sourceApp: existing.sourceAppName,
             sourceBundleID: existing.sourceBundleID,
             colorHex: newColorHex
         )
-        let inlineText = Self.inlineTextOrNil(newFullText)
 
         let stmt = try prepareLocked("""
             UPDATE items
@@ -429,7 +545,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
         guard let updated = fetchItemLocked(id: itemID) else {
             throw ClipJetError.itemNotFound(itemID)
         }
-        return updated
+        return (updated, searchLower)
     }
 
     /// Updates or clears the user-assigned display title of an item.
@@ -438,6 +554,11 @@ public final class SQLiteDatabase: @unchecked Sendable {
     ///   - title: New title, or `nil`/empty to clear.
     /// - Returns: Updated hydrated `ClipboardItem`.
     public func updateItemTitle(itemID: Int64, title: String?) throws -> ClipboardItem {
+        try updateItemTitleWithSearchLower(itemID: itemID, title: title).item
+    }
+
+    /// Updates or clears the user-assigned display title of an item and returns its refreshed `search_lower`.
+    func updateItemTitleWithSearchLower(itemID: Int64, title: String?) throws -> (item: ClipboardItem, searchLower: String) {
         lock.lock()
         defer { lock.unlock() }
 
@@ -446,11 +567,11 @@ public final class SQLiteDatabase: @unchecked Sendable {
         }
         let cleaned = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = (cleaned?.isEmpty == false) ? cleaned : nil
-        let existingFullText = fetchFullTextLocked(itemID: itemID)
+        let existingInlineText = Self.inlineTextOrNil(fetchFullTextLocked(itemID: itemID))
         let searchLower = Self.buildSearchLower(
             title: finalTitle,
             preview: existing.preview,
-            fullText: existingFullText,
+            inlineText: existingInlineText,
             filePaths: existing.filePaths,
             sourceApp: existing.sourceAppName,
             sourceBundleID: existing.sourceBundleID,
@@ -467,7 +588,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
         guard let updated = fetchItemLocked(id: itemID) else {
             throw ClipJetError.itemNotFound(itemID)
         }
-        return updated
+        return (updated, searchLower)
     }
 
     /// Deletes the specified items (cascading pinboard and paste-stack references).
@@ -808,6 +929,40 @@ public final class SQLiteDatabase: @unchecked Sendable {
         return results
     }
 
+    /// Fetches hydrated items along with bounded `search_lower` payloads for syncing `HotIndex` after pinboard edits.
+    /// - Parameters:
+    ///   - ids: Item identifiers to load.
+    ///   - maxSearchBytes: Maximum UTF-8 byte length of `search_lower` to load inline.
+    /// - Returns: Hydrated entries with search blob metadata.
+    func fetchItemsWithSearchLower(
+        ids: [Int64],
+        maxSearchBytes: Int = HotIndex.maxEntrySearchBytes
+    ) -> [(item: ClipboardItem, searchLower: String?, hasUnindexedTail: Bool)] {
+        guard !ids.isEmpty else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+
+        var results: [(item: ClipboardItem, searchLower: String?, hasUnindexedTail: Bool)] = []
+        for chunk in ids.chunked(into: 400) {
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let sql = """
+            SELECT \(Self.itemColumns),
+                   CASE WHEN LENGTH(CAST(items.search_lower AS BLOB)) <= ? THEN items.search_lower ELSE NULL END,
+                   CASE WHEN LENGTH(CAST(items.search_lower AS BLOB)) > ? THEN 1 ELSE 0 END
+            FROM items WHERE id IN (\(placeholders));
+            """
+            guard let stmt = try? prepareLocked(sql) else { continue }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(maxSearchBytes))
+            sqlite3_bind_int64(stmt, 2, Int64(maxSearchBytes))
+            for (offset, id) in chunk.enumerated() {
+                sqlite3_bind_int64(stmt, Int32(offset + 3), id)
+            }
+            results.append(contentsOf: collectHydratedItemsWithSearchBlobLocked(stmt))
+        }
+        return results
+    }
+
     // MARK: - Paste Stack
 
     /// Returns all entries currently queued in the Paste Stack ordered by `sort_order ASC, id ASC`.
@@ -1088,35 +1243,73 @@ public final class SQLiteDatabase: @unchecked Sendable {
         );
 
         CREATE INDEX IF NOT EXISTS idx_paste_stack_order ON paste_stack(sort_order ASC, id ASC);
+        """
+        try execLocked(ddl)
+        try ensureTrigramFTSLocked()
+    }
 
+    /// Creates or migrates `items_fts` to an external-content FTS5 `trigram case_sensitive 1` index
+    /// over pre-lowercased `items.search_lower`, rebuilding legacy `unicode61` databases in place.
+    private func ensureTrigramFTSLocked() throws {
+        var existingSQL: String?
+        if let stmt = try? prepareLocked("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items_fts' LIMIT 1;") {
+            defer { sqlite3_finalize(stmt) }
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                existingSQL = readOptionalText(stmt, column: 0)
+            }
+        }
+
+        let ftsDDL = """
         CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
-            title,
-            preview,
-            full_text,
-            source_app,
+            search_lower,
             content='items',
             content_rowid='id',
-            tokenize='unicode61'
+            tokenize='trigram case_sensitive 1'
         );
 
         CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
-            INSERT INTO items_fts(rowid, title, preview, full_text, source_app)
-            VALUES (new.id, COALESCE(new.title, ''), new.preview, COALESCE(new.full_text, ''), COALESCE(new.source_app, ''));
+            INSERT INTO items_fts(rowid, search_lower)
+            VALUES (new.id, new.search_lower);
         END;
 
         CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
-            INSERT INTO items_fts(items_fts, rowid, title, preview, full_text, source_app)
-            VALUES ('delete', old.id, COALESCE(old.title, ''), old.preview, COALESCE(old.full_text, ''), COALESCE(old.source_app, ''));
+            INSERT INTO items_fts(items_fts, rowid, search_lower)
+            VALUES ('delete', old.id, old.search_lower);
         END;
 
-        CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE OF title, preview, full_text, source_app ON items BEGIN
-            INSERT INTO items_fts(items_fts, rowid, title, preview, full_text, source_app)
-            VALUES ('delete', old.id, COALESCE(old.title, ''), old.preview, COALESCE(old.full_text, ''), COALESCE(old.source_app, ''));
-            INSERT INTO items_fts(rowid, title, preview, full_text, source_app)
-            VALUES (new.id, COALESCE(new.title, ''), new.preview, COALESCE(new.full_text, ''), COALESCE(new.source_app, ''));
+        CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE OF search_lower ON items WHEN old.search_lower IS NOT new.search_lower BEGIN
+            INSERT INTO items_fts(items_fts, rowid, search_lower)
+            VALUES ('delete', old.id, old.search_lower);
+            INSERT INTO items_fts(rowid, search_lower)
+            VALUES (new.id, new.search_lower);
         END;
         """
-        try execLocked(ddl)
+
+        guard let existingSQL else {
+            try execLocked(ftsDDL)
+            return
+        }
+
+        let normalized = existingSQL.lowercased()
+        let isCurrentSchema = normalized.contains("trigram")
+            && normalized.contains("case_sensitive 1")
+            && normalized.contains("search_lower")
+        if isCurrentSchema {
+            try execLocked(ftsDDL)
+            return
+        }
+
+        // Transparently migrate pre-existing unicode61 FTS5 tables to trigram over search_lower.
+        try inTransactionLocked {
+            try execLocked("""
+                DROP TRIGGER IF EXISTS items_ai;
+                DROP TRIGGER IF EXISTS items_ad;
+                DROP TRIGGER IF EXISTS items_au;
+                DROP TABLE IF EXISTS items_fts;
+            """)
+            try execLocked(ftsDDL)
+            try execLocked("INSERT INTO items_fts(items_fts) VALUES('rebuild');")
+        }
     }
 
     private func inTransactionLocked<T>(_ body: () throws -> T) throws -> T {
@@ -1136,26 +1329,51 @@ public final class SQLiteDatabase: @unchecked Sendable {
         fullText: String?,
         imageExtension: String?,
         preserveMetadataOnConflict: Bool
-    ) throws -> (item: ClipboardItem, wasDuplicate: Bool) {
-        let existsStmt = try prepareLocked("SELECT 1 FROM items WHERE content_hash = ? LIMIT 1;")
+    ) throws -> (item: ClipboardItem, wasDuplicate: Bool, searchLower: String) {
+        let existsStmt = try prepareLocked(
+            "SELECT title, source_app, source_bundle_id, search_lower FROM items WHERE content_hash = ? LIMIT 1;"
+        )
         bindText(existsStmt, index: 1, value: item.contentHash)
         let existedBefore = sqlite3_step(existsStmt) == SQLITE_ROW
+        let existingTitle = existedBefore ? readOptionalText(existsStmt, column: 0) : nil
+        let existingSourceApp = existedBefore ? readOptionalText(existsStmt, column: 1) : nil
+        let existingSourceBundleID = existedBefore ? readOptionalText(existsStmt, column: 2) : nil
+        let existingSearchLower = existedBefore ? (readOptionalText(existsStmt, column: 3) ?? "") : ""
         sqlite3_finalize(existsStmt)
 
         let filePathsJSON = item.filePaths.isEmpty
             ? "[]"
             : ((try? String(data: encoder.encode(item.filePaths), encoding: .utf8)) ?? "[]")
         let inlineText = Self.inlineTextOrNil(fullText)
-        let searchLower = Self.buildSearchLower(
-            title: item.title,
-            preview: item.preview,
-            fullText: fullText,
-            filePaths: item.filePaths,
-            sourceApp: item.sourceAppName,
-            sourceBundleID: item.sourceBundleID,
-            colorHex: item.colorHex
+
+        let effectiveTitle = preserveMetadataOnConflict
+            ? (item.title ?? existingTitle)
+            : (existedBefore ? existingTitle : item.title)
+        let effectiveSourceApp = item.sourceAppName ?? existingSourceApp
+        let effectiveSourceBundleID = item.sourceBundleID ?? existingSourceBundleID
+        let metadataChangedOnConflict = existedBefore && (
+            effectiveTitle != existingTitle
+                || effectiveSourceApp != existingSourceApp
+                || effectiveSourceBundleID != existingSourceBundleID
         )
 
+        let searchLower: String
+        if existedBefore && !metadataChangedOnConflict {
+            // Avoid rebuilding or updating search_lower (and triggering FTS5 re-index) on identical dedup bumps.
+            searchLower = existingSearchLower
+        } else {
+            searchLower = Self.buildSearchLower(
+                title: effectiveTitle,
+                preview: item.preview,
+                inlineText: inlineText,
+                filePaths: item.filePaths,
+                sourceApp: effectiveSourceApp,
+                sourceBundleID: effectiveSourceBundleID,
+                colorHex: item.colorHex
+            )
+        }
+
+        let searchLowerConflictClause = metadataChangedOnConflict ? ",\n            search_lower = excluded.search_lower" : ""
         let conflictUpdate = preserveMetadataOnConflict
             ? """
             title = COALESCE(excluded.title, items.title),
@@ -1165,7 +1383,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
             source_app = COALESCE(excluded.source_app, items.source_app),
             thumbnail_hash = COALESCE(items.thumbnail_hash, excluded.thumbnail_hash),
             image_width = COALESCE(items.image_width, excluded.image_width),
-            image_height = COALESCE(items.image_height, excluded.image_height)
+            image_height = COALESCE(items.image_height, excluded.image_height)\(searchLowerConflictClause)
             """
             : """
             last_copied_at = excluded.last_copied_at,
@@ -1174,7 +1392,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
             source_app = COALESCE(excluded.source_app, items.source_app),
             thumbnail_hash = COALESCE(items.thumbnail_hash, excluded.thumbnail_hash),
             image_width = COALESCE(items.image_width, excluded.image_width),
-            image_height = COALESCE(items.image_height, excluded.image_height)
+            image_height = COALESCE(items.image_height, excluded.image_height)\(searchLowerConflictClause)
             """
 
         let sql = """
@@ -1229,7 +1447,7 @@ public final class SQLiteDatabase: @unchecked Sendable {
         guard let stored = fetchItemLocked(id: rowID) else {
             throw ClipJetError.itemNotFound(rowID)
         }
-        return (stored, existedBefore)
+        return (stored, existedBefore, searchLower)
     }
 
     private func fetchItemLocked(id: Int64) -> ClipboardItem? {
@@ -1287,67 +1505,32 @@ public final class SQLiteDatabase: @unchecked Sendable {
         return result
     }
 
+    private func collectHydratedItemsWithSearchBlobLocked(
+        _ stmt: OpaquePointer
+    ) -> [(item: ClipboardItem, searchLower: String?, hasUnindexedTail: Bool)] {
+        var rows: [(item: ClipboardItem, searchLower: String?, hasUnindexedTail: Bool)] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let item = readItemRowLocked(stmt)
+            let searchLower = readOptionalText(stmt, column: 21)
+            let hasTail = sqlite3_column_int64(stmt, 22) != 0
+            rows.append((item: item, searchLower: searchLower, hasUnindexedTail: hasTail))
+        }
+
+        guard !rows.isEmpty else { return rows }
+        let memberships = fetchPinboardMembershipsLocked(itemIDs: rows.map { $0.item.id })
+        for index in rows.indices {
+            rows[index].item.pinboardIDs = memberships[rows[index].item.id] ?? []
+        }
+        return rows
+    }
+
     private func collectHydratedItemsLocked(_ stmt: OpaquePointer, expectedCount: Int = 0) -> [ClipboardItem] {
         var items: [ClipboardItem] = []
         if expectedCount > 0 {
             items.reserveCapacity(expectedCount)
         }
         while sqlite3_step(stmt) == SQLITE_ROW {
-            let id = sqlite3_column_int64(stmt, 0)
-            let hash = readOptionalText(stmt, column: 1) ?? ""
-            let typeRaw = readOptionalText(stmt, column: 2) ?? ClipboardItemType.text.rawValue
-            let type = ClipboardItemType(rawValue: typeRaw) ?? .text
-            let title = readOptionalText(stmt, column: 3)
-            let preview = readOptionalText(stmt, column: 4) ?? ""
-            let textBlobHash = readOptionalText(stmt, column: 5)
-            let richBlobHash = readOptionalText(stmt, column: 6)
-            let richFormat = readOptionalText(stmt, column: 7)
-            let imageBlobHash = readOptionalText(stmt, column: 8)
-            let thumbnailHash = readOptionalText(stmt, column: 9)
-            // Avoid Data allocation and JSONDecoder overhead on non-file items whose column is the literal "[]".
-            let filePaths: [String]
-            if let pathsJSON = readOptionalText(stmt, column: 10),
-               !pathsJSON.isEmpty,
-               pathsJSON != "[]" {
-                filePaths = (try? decoder.decode([String].self, from: Data(pathsJSON.utf8))) ?? []
-            } else {
-                filePaths = []
-            }
-            let sourceBundleID = readOptionalText(stmt, column: 11)
-            let sourceApp = readOptionalText(stmt, column: 12)
-            let charCount = Int(sqlite3_column_int64(stmt, 13))
-            let byteSize = sqlite3_column_int64(stmt, 14)
-            let imageWidth = readOptionalInt(stmt, column: 15)
-            let imageHeight = readOptionalInt(stmt, column: 16)
-            let colorHex = readOptionalText(stmt, column: 17)
-            let copyCount = Int(sqlite3_column_int64(stmt, 18))
-            let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 19))
-            let lastCopiedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 20))
-
-            items.append(ClipboardItem(
-                id: id,
-                contentHash: hash,
-                type: type,
-                title: title,
-                preview: preview,
-                textBlobHash: textBlobHash,
-                richBlobHash: richBlobHash,
-                richFormat: richFormat,
-                imageBlobHash: imageBlobHash,
-                thumbnailHash: thumbnailHash,
-                filePaths: filePaths,
-                sourceBundleID: sourceBundleID,
-                sourceAppName: sourceApp,
-                charCount: charCount,
-                byteSize: byteSize,
-                imageWidth: imageWidth,
-                imageHeight: imageHeight,
-                colorHex: colorHex,
-                copyCount: copyCount,
-                createdAt: createdAt,
-                lastCopiedAt: lastCopiedAt,
-                pinboardIDs: []
-            ))
+            items.append(readItemRowLocked(stmt))
         }
 
         guard !items.isEmpty else { return items }
@@ -1356,6 +1539,64 @@ public final class SQLiteDatabase: @unchecked Sendable {
             items[index].pinboardIDs = memberships[items[index].id] ?? []
         }
         return items
+    }
+
+    private func readItemRowLocked(_ stmt: OpaquePointer) -> ClipboardItem {
+        let id = sqlite3_column_int64(stmt, 0)
+        let hash = readOptionalText(stmt, column: 1) ?? ""
+        let typeRaw = readOptionalText(stmt, column: 2) ?? ClipboardItemType.text.rawValue
+        let type = ClipboardItemType(rawValue: typeRaw) ?? .text
+        let title = readOptionalText(stmt, column: 3)
+        let preview = readOptionalText(stmt, column: 4) ?? ""
+        let textBlobHash = readOptionalText(stmt, column: 5)
+        let richBlobHash = readOptionalText(stmt, column: 6)
+        let richFormat = readOptionalText(stmt, column: 7)
+        let imageBlobHash = readOptionalText(stmt, column: 8)
+        let thumbnailHash = readOptionalText(stmt, column: 9)
+        // Avoid Data allocation and JSONDecoder overhead on non-file items whose column is the literal "[]".
+        let filePaths: [String]
+        if let pathsJSON = readOptionalText(stmt, column: 10),
+           !pathsJSON.isEmpty,
+           pathsJSON != "[]" {
+            filePaths = (try? decoder.decode([String].self, from: Data(pathsJSON.utf8))) ?? []
+        } else {
+            filePaths = []
+        }
+        let sourceBundleID = readOptionalText(stmt, column: 11)
+        let sourceApp = readOptionalText(stmt, column: 12)
+        let charCount = Int(sqlite3_column_int64(stmt, 13))
+        let byteSize = sqlite3_column_int64(stmt, 14)
+        let imageWidth = readOptionalInt(stmt, column: 15)
+        let imageHeight = readOptionalInt(stmt, column: 16)
+        let colorHex = readOptionalText(stmt, column: 17)
+        let copyCount = Int(sqlite3_column_int64(stmt, 18))
+        let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 19))
+        let lastCopiedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 20))
+
+        return ClipboardItem(
+            id: id,
+            contentHash: hash,
+            type: type,
+            title: title,
+            preview: preview,
+            textBlobHash: textBlobHash,
+            richBlobHash: richBlobHash,
+            richFormat: richFormat,
+            imageBlobHash: imageBlobHash,
+            thumbnailHash: thumbnailHash,
+            filePaths: filePaths,
+            sourceBundleID: sourceBundleID,
+            sourceAppName: sourceApp,
+            charCount: charCount,
+            byteSize: byteSize,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            colorHex: colorHex,
+            copyCount: copyCount,
+            createdAt: createdAt,
+            lastCopiedAt: lastCopiedAt,
+            pinboardIDs: []
+        )
     }
 
     private func fetchPinboardMembershipsLocked(itemIDs: [Int64]) -> [Int64: [Int64]] {
@@ -1481,15 +1722,49 @@ public final class SQLiteDatabase: @unchecked Sendable {
             .replacingOccurrences(of: "_", with: "\\_")
     }
 
+    /// Truncates `text` to the longest valid UTF-8 character prefix not exceeding `maxBytes`.
+    /// - Parameters:
+    ///   - text: Original plain text.
+    ///   - maxBytes: Maximum UTF-8 byte length permitted.
+    /// - Returns: Valid UTF-8 prefix string whose `utf8.count <= maxBytes`.
+    static func truncateUTF8Prefix(_ text: String, maxBytes: Int) -> String {
+        guard maxBytes > 0 else { return "" }
+        guard text.utf8.count > maxBytes else { return text }
+
+        let utf8 = text.utf8
+        var boundary = utf8.index(utf8.startIndex, offsetBy: maxBytes)
+        // Step back until aligned to a valid Swift Character (extended grapheme cluster & UTF-8 scalar) boundary.
+        while boundary > utf8.startIndex, String.Index(boundary, within: text) == nil {
+            boundary = utf8.index(before: boundary)
+        }
+        if let charBoundary = String.Index(boundary, within: text), charBoundary > text.startIndex {
+            return String(text[..<charBoundary])
+        }
+
+        // Degenerate single-grapheme fallback: snap to the nearest valid UnicodeScalar boundary.
+        var scalarBoundary = utf8.index(utf8.startIndex, offsetBy: maxBytes)
+        while scalarBoundary > utf8.startIndex,
+              String.UnicodeScalarView.Index(scalarBoundary, within: text.unicodeScalars) == nil {
+            scalarBoundary = utf8.index(before: scalarBoundary)
+        }
+        if let validScalar = String.UnicodeScalarView.Index(scalarBoundary, within: text.unicodeScalars) {
+            return String(text.unicodeScalars[..<validScalar])
+        }
+        return ""
+    }
+
+    /// Returns `text` truncated to at most `maxInlineTextBytes` UTF-8 bytes on a valid character boundary,
+    /// keeping the first 64 KB indexed in `items.full_text` and FTS5 while oversized payloads continue
+    /// to materialize their complete content from `BlobStore`.
     private static func inlineTextOrNil(_ text: String?) -> String? {
-        guard let text, text.utf8.count <= maxInlineTextBytes else { return nil }
-        return text
+        guard let text else { return nil }
+        return truncateUTF8Prefix(text, maxBytes: maxInlineTextBytes)
     }
 
     private static func buildSearchLower(
         title: String?,
         preview: String,
-        fullText: String?,
+        inlineText: String?,
         filePaths: [String],
         sourceApp: String?,
         sourceBundleID: String?,
@@ -1498,16 +1773,18 @@ public final class SQLiteDatabase: @unchecked Sendable {
         var parts: [String] = []
         parts.reserveCapacity(7)
         if let title, !title.isEmpty { parts.append(title) }
-        if !preview.isEmpty { parts.append(preview) }
-        if let fullText, !fullText.isEmpty {
-            // Cap indexed lowercase text so oversized pastes never inflate SQLite pages.
-            if fullText.utf8.count <= maxInlineTextBytes {
-                parts.append(fullText)
-            } else {
-                parts.append(String(fullText.prefix(maxInlineTextBytes / 2)))
+        // Skip preview when identical to inlineText (the common short-item case) to avoid doubling
+        // both search_lower storage and FTS5 trigram postings.
+        if !preview.isEmpty && preview != inlineText { parts.append(preview) }
+        if let inlineText, !inlineText.isEmpty {
+            parts.append(inlineText)
+        }
+        if !filePaths.isEmpty {
+            let joinedPaths = filePaths.joined(separator: "\n")
+            if joinedPaths != inlineText {
+                parts.append(joinedPaths)
             }
         }
-        if !filePaths.isEmpty { parts.append(filePaths.joined(separator: "\n")) }
         if let colorHex, !colorHex.isEmpty { parts.append(colorHex) }
         if let sourceApp, !sourceApp.isEmpty { parts.append(sourceApp) }
         if let sourceBundleID, !sourceBundleID.isEmpty { parts.append(sourceBundleID) }

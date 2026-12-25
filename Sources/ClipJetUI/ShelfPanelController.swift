@@ -5,10 +5,17 @@ import Foundation
 import QuartzCore
 
 /// Borderless, non-activating floating panel that accepts key focus without stealing active-app status
-/// from the destination application targeted by direct paste.
+/// or main-window status from regular windows.
 private final class ShelfPanel: NSPanel {
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if super.performKeyEquivalent(with: event) {
+            return true
+        }
+        return StandardMainMenu.forwardKeyEquivalentIfInactive(event)
+    }
 }
 
 /// Scroll view that preserves native 120 Hz trackpad horizontal inertia while smoothly translating vertical
@@ -438,6 +445,11 @@ private final class NonInteractiveIconView: NSImageView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// Layer-backed overlay view that passes all pointer hit-tests through to its enclosing button.
+private final class NonInteractiveView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// Flipped pill button with continuous superellipse corners, hover tint, and crisp solid active capsule styling.
 private final class PillButton: NSButton {
     var normalBackground: NSColor = Theme.pillBackgroundColor {
@@ -467,6 +479,13 @@ private final class PillButton: NSButton {
     }
     var onRightClick: ((NSEvent) -> NSMenu?)?
     var dropHighlightColor: NSColor?
+    /// Highlights the pill with a subtle dashed guide border while the user drags a card across the shelf.
+    var isDropGuideActive: Bool = false {
+        didSet {
+            guard oldValue != isDropGuideActive else { return }
+            updateAppearanceColors(animated: true)
+        }
+    }
     var onAcceptItemIDsDrop: (([Int64]) -> Bool)? {
         didSet {
             if onAcceptItemIDsDrop != nil {
@@ -474,11 +493,13 @@ private final class PillButton: NSButton {
             } else {
                 unregisterDraggedTypes()
             }
+            updateAppearanceColors()
         }
     }
 
     private let dotView = NSView()
     private let centerIconView = NonInteractiveIconView()
+    private let dropGuideLayer = CAShapeLayer()
     private var rawTitle: String = ""
     private var isIconOnly: Bool = false
     private var isHovered: Bool = false
@@ -501,6 +522,12 @@ private final class PillButton: NSButton {
         layer?.shadowOffset = CGSize(width: 0, height: -0.5)
         font = .systemFont(ofSize: 11.5, weight: .medium)
         contentTintColor = normalForeground
+
+        dropGuideLayer.fillColor = nil
+        dropGuideLayer.lineWidth = 1.15
+        dropGuideLayer.lineDashPattern = [3.5, 2.5]
+        dropGuideLayer.isHidden = true
+        layer?.addSublayer(dropGuideLayer)
 
         dotView.wantsLayer = true
         dotView.layer?.cornerRadius = 3.5
@@ -560,6 +587,8 @@ private final class PillButton: NSButton {
         if bounds != lastShadowBounds {
             lastShadowBounds = bounds
             let radius = bounds.height * 0.5
+            let guideRect = bounds.insetBy(dx: 0.75, dy: 0.75)
+            let guideRadius = max(0, guideRect.height * 0.5)
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer?.cornerRadius = radius
@@ -568,6 +597,13 @@ private final class PillButton: NSButton {
                 roundedRect: bounds,
                 cornerWidth: radius,
                 cornerHeight: radius,
+                transform: nil
+            )
+            dropGuideLayer.frame = bounds
+            dropGuideLayer.path = CGPath(
+                roundedRect: guideRect,
+                cornerWidth: guideRadius,
+                cornerHeight: guideRadius,
                 transform: nil
             )
             CATransaction.commit()
@@ -703,8 +739,11 @@ private final class PillButton: NSButton {
                 CATransaction.setDisableActions(true)
             }
 
+            let showDropGuide = isDropGuideActive && !isDropTargeted && (onAcceptItemIDsDrop != nil)
+            let dropColor = dropHighlightColor ?? dotColor ?? activeBackground
+
             if isDropTargeted {
-                let dropColor = dropHighlightColor ?? dotColor ?? activeBackground
+                dropGuideLayer.isHidden = true
                 layer?.backgroundColor = dropColor.withAlphaComponent(isDark ? 0.34 : 0.20).cgColor
                 layer?.borderWidth = 1.75
                 layer?.borderColor = dropColor.cgColor
@@ -715,15 +754,28 @@ private final class PillButton: NSButton {
                     ? (activeBackground.blended(withFraction: 0.08, of: .white) ?? activeBackground)
                     : activeBackground
                 layer?.backgroundColor = fill.cgColor
-                layer?.borderWidth = 0.5
+                layer?.borderWidth = showDropGuide ? 0 : 0.5
                 layer?.borderColor = NSColor.white.withAlphaComponent(isDark ? 0.16 : 0.22).cgColor
                 layer?.shadowOpacity = isDark ? 0.14 : 0.06
+                dropGuideLayer.isHidden = !showDropGuide
+                if showDropGuide {
+                    dropGuideLayer.strokeColor = NSColor.white.withAlphaComponent(isDark ? 0.65 : 0.80).cgColor
+                }
+            } else if showDropGuide {
+                layer?.backgroundColor = dropColor.withAlphaComponent(isDark ? 0.13 : 0.08).cgColor
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
+                layer?.shadowOpacity = 0
+                dropGuideLayer.isHidden = false
+                dropGuideLayer.strokeColor = dropColor.withAlphaComponent(isDark ? 0.78 : 0.68).cgColor
             } else if isHovered {
+                dropGuideLayer.isHidden = true
                 layer?.backgroundColor = Theme.pillHoverColor.cgColor
                 layer?.borderWidth = 0.5
                 layer?.borderColor = Theme.cardHoverBorderColor.cgColor
                 layer?.shadowOpacity = 0
             } else {
+                dropGuideLayer.isHidden = true
                 layer?.backgroundColor = normalBackground.cgColor
                 layer?.borderWidth = 0.5
                 layer?.borderColor = Theme.pillBorderColor.cgColor
@@ -753,6 +805,13 @@ private final class ToolbarIconButton: NSButton {
     var hoverTintColor: NSColor = .labelColor {
         didSet { updateHoverStyle() }
     }
+    /// Highlights this drop-capable toolbar icon with a subtle dashed border during card drags.
+    var isDropGuideActive: Bool = false {
+        didSet {
+            guard oldValue != isDropGuideActive else { return }
+            updateHoverStyle(animated: true)
+        }
+    }
     var onAcceptItemIDsDrop: (([Int64]) -> Bool)? {
         didSet {
             if onAcceptItemIDsDrop != nil {
@@ -760,12 +819,20 @@ private final class ToolbarIconButton: NSButton {
             } else {
                 unregisterDraggedTypes()
             }
+            updateHoverStyle()
         }
     }
 
+    private let dropGuideLayer = CAShapeLayer()
+    private let badgePillView = NonInteractiveView()
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private let recordingDotView = NonInteractiveView()
+    private var badgeCount: Int = 0
+    private var isRecordingIndicatorActive: Bool = false
     private var isHovered: Bool = false
     private var isDropTargeted: Bool = false
     private var hoverTrackingArea: NSTrackingArea?
+    private var lastGuideBounds: NSRect = .zero
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -774,7 +841,79 @@ private final class ToolbarIconButton: NSButton {
         wantsLayer = true
         layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
+        layer?.masksToBounds = false
+
+        dropGuideLayer.fillColor = nil
+        dropGuideLayer.lineWidth = 1.15
+        dropGuideLayer.lineDashPattern = [3.5, 2.5]
+        dropGuideLayer.isHidden = true
+        layer?.addSublayer(dropGuideLayer)
+
+        badgePillView.wantsLayer = true
+        badgePillView.layer?.cornerRadius = 6
+        badgePillView.layer?.cornerCurve = .continuous
+        badgePillView.layer?.borderWidth = 1.0
+        badgePillView.isHidden = true
+        addSubview(badgePillView)
+
+        badgeLabel.font = .monospacedDigitSystemFont(ofSize: 8.5, weight: .bold)
+        badgeLabel.textColor = .white
+        badgeLabel.alignment = .center
+        badgeLabel.lineBreakMode = .byClipping
+        badgePillView.addSubview(badgeLabel)
+
+        recordingDotView.wantsLayer = true
+        recordingDotView.layer?.cornerRadius = 3.5
+        recordingDotView.layer?.cornerCurve = .continuous
+        recordingDotView.layer?.borderWidth = 1.0
+        recordingDotView.isHidden = true
+        addSubview(recordingDotView)
+
         updateHoverStyle()
+    }
+
+    /// Updates the toolbar icon's compact numeric count badge and live recording indicator dot.
+    /// - Parameters:
+    ///   - count: Queued entry count (`<= 0` hides the numeric pill).
+    ///   - isRecording: When `true`, displays a red recording dot at top-right and accents the badge in red.
+    func setBadge(count: Int, isRecording: Bool) {
+        badgeCount = max(0, count)
+        isRecordingIndicatorActive = isRecording
+        badgeLabel.stringValue = badgeCount > 99 ? "99+" : "\(badgeCount)"
+        badgePillView.isHidden = (badgeCount == 0)
+        recordingDotView.isHidden = !isRecording
+        updateBadgeColors()
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        if bounds != lastGuideBounds {
+            lastGuideBounds = bounds
+            let guideRect = bounds.insetBy(dx: 0.75, dy: 0.75)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dropGuideLayer.frame = bounds
+            dropGuideLayer.path = CGPath(
+                roundedRect: guideRect,
+                cornerWidth: 6.25,
+                cornerHeight: 6.25,
+                transform: nil
+            )
+            CATransaction.commit()
+        }
+
+        // NSButton uses flipped coordinates (y=0 at top): prioritize top-right for the recording dot when active.
+        if !recordingDotView.isHidden {
+            recordingDotView.frame = NSRect(x: bounds.width - 8.5, y: 1.5, width: 7, height: 7)
+        }
+        if !badgePillView.isHidden {
+            let pillH: CGFloat = 12
+            let pillW = min(24, max(12, ceil(badgeLabel.intrinsicContentSize.width) + 6))
+            let pillY: CGFloat = isRecordingIndicatorActive ? (bounds.height - pillH - 1) : 1
+            badgePillView.frame = NSRect(x: bounds.width - pillW - 0.5, y: pillY, width: pillW, height: pillH)
+            badgeLabel.frame = NSRect(x: 0, y: 0.5, width: pillW, height: pillH - 1)
+        }
     }
 
     @available(*, unavailable)
@@ -852,6 +991,8 @@ private final class ToolbarIconButton: NSButton {
     }
 
     private func updateHoverStyle(animated: Bool = false) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let showDropGuide = isDropGuideActive && !isDropTargeted && (onAcceptItemIDsDrop != nil)
         effectiveAppearance.performAsCurrentDrawingAppearance {
             CATransaction.begin()
             if animated {
@@ -861,10 +1002,19 @@ private final class ToolbarIconButton: NSButton {
             }
             if isDropTargeted {
                 let accent = NSColor.controlAccentColor
+                dropGuideLayer.isHidden = true
                 layer?.backgroundColor = accent.withAlphaComponent(0.20).cgColor
                 layer?.borderWidth = 1.5
                 layer?.borderColor = accent.cgColor
+            } else if showDropGuide {
+                let accent = NSColor.controlAccentColor
+                dropGuideLayer.isHidden = false
+                dropGuideLayer.strokeColor = accent.withAlphaComponent(isDark ? 0.78 : 0.68).cgColor
+                layer?.backgroundColor = accent.withAlphaComponent(isDark ? 0.14 : 0.09).cgColor
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
             } else {
+                dropGuideLayer.isHidden = true
                 layer?.backgroundColor = isHovered ? Theme.pillHoverColor.cgColor : NSColor.clear.cgColor
                 layer?.borderWidth = 0
                 layer?.borderColor = nil
@@ -872,7 +1022,34 @@ private final class ToolbarIconButton: NSButton {
             CATransaction.commit()
             contentTintColor = isDropTargeted ? NSColor.controlAccentColor : (isHovered ? hoverTintColor : baseTintColor)
         }
+        updateBadgeColors()
     }
+
+    private func updateBadgeColors() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let ringColor = NSColor(calibratedWhite: isDark ? 0.14 : 0.96, alpha: 0.92).cgColor
+            recordingDotView.layer?.backgroundColor = NSColor.systemRed.cgColor
+            recordingDotView.layer?.borderColor = ringColor
+            let pillTint: NSColor = isRecordingIndicatorActive ? .systemRed : .controlAccentColor
+            badgePillView.layer?.backgroundColor = pillTint.cgColor
+            badgePillView.layer?.borderColor = ringColor
+        }
+    }
+}
+
+/// Controls how `VirtualizedCardStripView` updates mounted cards after layout or dataset changes.
+private enum CardStripReloadMode {
+    /// Geometry or scroll update only: keeps mounted cards at identical indices without re-checking item identities.
+    case preserveLayout
+    /// Dataset changed: matches currently mounted cards by `itemID` in place without teardown,
+    /// repurposes departing cards for newly entering indices, and recycles only excess views.
+    case reconcileItems
+}
+
+/// Button inside the floating shelf toast pill that responds immediately on the first click.
+private final class FirstMouseToastButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// Virtualized horizontal strip that keeps only visible cards (+ small overscan buffer) instantiated
@@ -886,8 +1063,11 @@ private final class VirtualizedCardStripView: NSView {
     var verticalCenterInset: CGFloat = 0
     var overscanCount: Int = 4
 
+    var onItemID: ((Int) -> Int64?)?
     var onConfigureCard: ((CardView, Int, Int?) -> Void)?
+    var onReuseExistingCard: ((CardView, Int, Int?) -> Void)?
     var onSelectionUpdateCard: ((CardView, Int, Int?) -> Void)?
+    var onRecycleCard: ((CardView) -> Void)?
     var onKeyFocusRequested: (() -> Void)?
 
     private var itemCount: Int = 0
@@ -905,22 +1085,50 @@ private final class VirtualizedCardStripView: NSView {
         super.mouseDown(with: event)
     }
 
-    func updateLayout(itemCount: Int, cardWidth: CGFloat, cardHeight: CGFloat, stripHeight: CGFloat, preserveCells: Bool) {
+    /// Updates strip dimensions and refreshes visible cards either incrementally by `itemID` or for layout-only changes.
+    /// - Parameters:
+    ///   - itemCount: Total items in the current dataset.
+    ///   - cardWidth: Card width in points.
+    ///   - cardHeight: Card height in points.
+    ///   - stripHeight: Enclosing strip viewport height in points.
+    ///   - mode: Whether to preserve index bindings or reconcile mounted cards incrementally by item identity.
+    func updateLayout(
+        itemCount: Int,
+        cardWidth: CGFloat,
+        cardHeight: CGFloat,
+        stripHeight: CGFloat,
+        mode: CardStripReloadMode
+    ) {
         self.itemCount = itemCount
         self.cardWidth = cardWidth
         self.cardHeight = cardHeight
         self.verticalCenterInset = max(10, (stripHeight - cardHeight) * 0.5)
 
         let totalWidth = totalContentWidth(for: itemCount)
-        let targetFrame = NSRect(x: 0, y: 0, width: max(totalWidth, enclosingScrollView?.contentView.bounds.width ?? 0), height: stripHeight)
+        let scrollWidth = enclosingScrollView?.contentView.bounds.width ?? 0
+        let targetFrame = NSRect(x: 0, y: 0, width: max(totalWidth, scrollWidth), height: stripHeight)
         if frame != targetFrame {
             frame = targetFrame
         }
 
-        if !preserveCells {
-            recycleAll()
+        // Clamp horizontal scroll offset before computing visible cards when the filtered strip shrinks.
+        if let scrollView = enclosingScrollView {
+            let maxOffsetX = max(0, targetFrame.width - scrollView.contentView.bounds.width)
+            let origin = scrollView.contentView.bounds.origin
+            if origin.x > maxOffsetX {
+                (scrollView as? HorizontalScrollView)?.cancelSmoothScroll()
+                scrollView.contentView.scroll(to: NSPoint(x: maxOffsetX, y: 0))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
         }
-        reloadVisibleCards(in: enclosingScrollView?.contentView.bounds ?? bounds, forceReconfigure: !preserveCells)
+
+        let visibleRect = enclosingScrollView?.contentView.bounds ?? bounds
+        switch mode {
+        case .preserveLayout:
+            reloadVisibleCards(in: visibleRect, forceReconfigure: false)
+        case .reconcileItems:
+            reconcileVisibleCards(in: visibleRect)
+        }
     }
 
     func totalContentWidth(for count: Int) -> CGFloat {
@@ -943,6 +1151,106 @@ private final class VirtualizedCardStripView: NSView {
         let adjusted = max(0, visibleRect.minX - horizontalPadding + 8)
         let idx = Int(floor(adjusted / stride))
         return min(max(idx, 0), itemCount - 1)
+    }
+
+    /// Reconciles visible cards against an updated dataset without tearing down surviving `CardView` instances.
+    /// Surviving cards match by `itemID` and reposition atomically; departing cards are repurposed in place
+    /// for newly entering slots before recycling genuinely excess views back to `reusablePool`.
+    /// - Parameter visibleRect: Current visible bounds of the enclosing clip view.
+    private func reconcileVisibleCards(in visibleRect: NSRect) {
+        guard itemCount > 0 else {
+            recycleAll()
+            return
+        }
+
+        let stride = cardWidth + cardSpacing
+        let rawFirst = Int(floor((visibleRect.minX - horizontalPadding) / stride))
+        let rawLast = Int(ceil((visibleRect.maxX - horizontalPadding) / stride))
+        let bufferedFirst = max(0, rawFirst - overscanCount)
+        let bufferedLast = min(itemCount - 1, rawLast + overscanCount)
+        let targetRange = bufferedFirst...bufferedLast
+        let firstShortcutBase = firstVisibleIndex(in: visibleRect)
+
+        lastFirstVisibleSlot = firstShortcutBase
+        lastBufferedRange = targetRange
+        lastLayoutGeometry = (width: cardWidth, height: cardHeight, inset: verticalCenterInset)
+
+        // Index mounted cards by itemID so cards that remain visible avoid prepareForReuse/removeFromSuperview flicker.
+        var mountedByItemID: [Int64: CardView] = Dictionary(minimumCapacity: visibleCards.count)
+        var leftoverCards: [CardView] = []
+        for (_, card) in visibleCards {
+            if let existingID = card.itemID, mountedByItemID[existingID] == nil {
+                mountedByItemID[existingID] = card
+            } else {
+                leftoverCards.append(card)
+            }
+        }
+
+        var nextVisibleCards: [Int: CardView] = Dictionary(minimumCapacity: targetRange.count)
+        var missingIndices: [Int] = []
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        // Pass 1: Keep and reposition surviving mounted cards matching by itemID.
+        for index in targetRange {
+            let relativeSlot = index - firstShortcutBase
+            let shortcutIndex = (0..<9).contains(relativeSlot) ? relativeSlot : nil
+            let cardFrame = frameForItem(at: index)
+
+            if let targetID = onItemID?(index),
+               let existing = mountedByItemID.removeValue(forKey: targetID) {
+                if existing.frame != cardFrame {
+                    existing.frame = cardFrame
+                }
+                nextVisibleCards[index] = existing
+                if let reuseHandler = onReuseExistingCard {
+                    reuseHandler(existing, index, shortcutIndex)
+                } else {
+                    onConfigureCard?(existing, index, shortcutIndex)
+                }
+            } else {
+                missingIndices.append(index)
+            }
+        }
+
+        leftoverCards.append(contentsOf: mountedByItemID.values)
+
+        // Pass 2: Populate newly entering slots by repurposing departing mounted cards in place first.
+        for index in missingIndices {
+            let relativeSlot = index - firstShortcutBase
+            let shortcutIndex = (0..<9).contains(relativeSlot) ? relativeSlot : nil
+            let cardFrame = frameForItem(at: index)
+
+            let card: CardView
+            if let repurposed = leftoverCards.popLast() {
+                card = repurposed
+                if card.frame != cardFrame {
+                    card.frame = cardFrame
+                }
+            } else {
+                let pooled = reusablePool.popLast() ?? CardView(frame: cardFrame)
+                if pooled.frame != cardFrame {
+                    pooled.frame = cardFrame
+                }
+                addSubview(pooled)
+                card = pooled
+            }
+
+            nextVisibleCards[index] = card
+            onConfigureCard?(card, index, shortcutIndex)
+        }
+
+        // Recycle only genuinely excess views beyond the new buffered viewport count.
+        for excess in leftoverCards {
+            onRecycleCard?(excess)
+            excess.prepareForReuse()
+            excess.removeFromSuperview()
+            reusablePool.append(excess)
+        }
+
+        visibleCards = nextVisibleCards
+        CATransaction.commit()
     }
 
     func reloadVisibleCards(in visibleRect: NSRect, forceReconfigure: Bool) {
@@ -983,6 +1291,7 @@ private final class VirtualizedCardStripView: NSView {
         }
         for index in toRecycle {
             if let card = visibleCards.removeValue(forKey: index) {
+                onRecycleCard?(card)
                 card.prepareForReuse()
                 card.removeFromSuperview()
                 reusablePool.append(card)
@@ -1085,6 +1394,7 @@ private final class VirtualizedCardStripView: NSView {
 
     private func recycleAll() {
         for (_, card) in visibleCards {
+            onRecycleCard?(card)
             card.prepareForReuse()
             card.removeFromSuperview()
             reusablePool.append(card)
@@ -1095,20 +1405,34 @@ private final class VirtualizedCardStripView: NSView {
 }
 
 /// Inline popover controller for creating, renaming, recoloring, or deleting a user pinboard.
+/// Keeps the popover open with all edits preserved and displays an inline error banner if persistence fails.
 @MainActor
 private final class PinboardEditorViewController: NSViewController, NSTextFieldDelegate {
+    private static let popoverWidth: CGFloat = 280
+
     private let existingPinboard: Pinboard?
-    private let onSave: (String, PinboardColor) -> Void
+    private let onSave: (String, PinboardColor) -> Result<Void, Error>
     private let onDelete: (() -> Void)?
     private let onClose: () -> Void
 
+    private let headingLabel = NSTextField(labelWithString: "")
     private let nameField = NSTextField()
+    private let errorLabel = NSTextField(wrappingLabelWithString: "")
+    private let saveButton = NSButton(title: "", target: nil, action: nil)
+    private let cancelButton = NSButton(title: "", target: nil, action: nil)
+    private var deleteButton: NSButton?
     private var selectedColor: PinboardColor
     private var swatchButtons: [PinboardColor: NSButton] = [:]
 
+    /// Creates a pinboard editor popover controller.
+    /// - Parameters:
+    ///   - pinboard: Existing pinboard to edit, or `nil` when creating a new pinboard.
+    ///   - onSave: Persistence callback returning `.success(())` to dismiss or `.failure(error)` to retain edits inline.
+    ///   - onDelete: Optional callback triggered after closing the popover when deleting an existing pinboard.
+    ///   - onClose: Callback that dismisses the hosting `NSPopover`.
     init(
         pinboard: Pinboard?,
-        onSave: @escaping (String, PinboardColor) -> Void,
+        onSave: @escaping (String, PinboardColor) -> Result<Void, Error>,
         onDelete: (() -> Void)?,
         onClose: @escaping () -> Void
     ) {
@@ -1126,24 +1450,22 @@ private final class PinboardEditorViewController: NSViewController, NSTextFieldD
     }
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: existingPinboard == nil ? 142 : 172))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: Self.popoverWidth, height: 142))
         self.view = root
 
-        let heading = NSTextField(labelWithString: existingPinboard == nil ? L10n.text("New Pinboard", zh: "新建分类") : L10n.text("Edit Pinboard", zh: "编辑分类"))
-        heading.font = .systemFont(ofSize: 13, weight: .semibold)
-        heading.frame = NSRect(x: 16, y: root.bounds.height - 30, width: 248, height: 18)
-        root.addSubview(heading)
+        headingLabel.stringValue = existingPinboard == nil
+            ? L10n.text("New Pinboard", zh: "新建分类")
+            : L10n.text("Edit Pinboard", zh: "编辑分类")
+        headingLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        root.addSubview(headingLabel)
 
         nameField.placeholderString = L10n.text("Pinboard name", zh: "分类名称")
         nameField.stringValue = existingPinboard?.name ?? ""
         nameField.delegate = self
-        nameField.frame = NSRect(x: 16, y: root.bounds.height - 62, width: 248, height: 24)
         root.addSubview(nameField)
 
-        var x: CGFloat = 16
-        let swatchY = root.bounds.height - 96
         for color in PinboardColor.allCases {
-            let button = NSButton(frame: NSRect(x: x, y: swatchY, width: 24, height: 24))
+            let button = NSButton(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
             button.title = ""
             button.isBordered = false
             button.wantsLayer = true
@@ -1154,29 +1476,41 @@ private final class PinboardEditorViewController: NSViewController, NSTextFieldD
             button.tag = PinboardColor.allCases.firstIndex(of: color) ?? 0
             root.addSubview(button)
             swatchButtons[color] = button
-            x += 32
         }
         updateSwatchSelection()
 
-        let saveButton = NSButton(title: existingPinboard == nil ? L10n.text("Create", zh: "创建") : L10n.text("Save", zh: "保存"), target: self, action: #selector(handleSave))
+        errorLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        errorLabel.textColor = .systemRed
+        errorLabel.maximumNumberOfLines = 2
+        errorLabel.lineBreakMode = .byTruncatingTail
+        errorLabel.isHidden = true
+        root.addSubview(errorLabel)
+
+        saveButton.title = existingPinboard == nil
+            ? L10n.text("Create", zh: "创建")
+            : L10n.text("Save", zh: "保存")
+        saveButton.target = self
+        saveButton.action = #selector(handleSave)
         saveButton.bezelStyle = .rounded
         saveButton.keyEquivalent = "\r"
-        saveButton.frame = NSRect(x: 192, y: 12, width: 72, height: 28)
         root.addSubview(saveButton)
 
-        let cancelButton = NSButton(title: L10n.text("Cancel", zh: "取消"), target: self, action: #selector(handleCancel))
+        cancelButton.title = L10n.text("Cancel", zh: "取消")
+        cancelButton.target = self
+        cancelButton.action = #selector(handleCancel)
         cancelButton.bezelStyle = .rounded
         cancelButton.keyEquivalent = "\u{1b}"
-        cancelButton.frame = NSRect(x: 114, y: 12, width: 72, height: 28)
         root.addSubview(cancelButton)
 
         if onDelete != nil {
-            let deleteButton = NSButton(title: L10n.text("Delete Pinboard", zh: "删除分类"), target: self, action: #selector(handleDelete))
-            deleteButton.bezelStyle = .rounded
-            deleteButton.contentTintColor = .systemRed
-            deleteButton.frame = NSRect(x: 16, y: 44, width: 128, height: 24)
-            root.addSubview(deleteButton)
+            let button = NSButton(title: L10n.text("Delete Pinboard", zh: "删除分类"), target: self, action: #selector(handleDelete))
+            button.bezelStyle = .rounded
+            button.contentTintColor = .systemRed
+            root.addSubview(button)
+            deleteButton = button
         }
+
+        relayout()
     }
 
     override func viewDidAppear() {
@@ -1197,6 +1531,12 @@ private final class PinboardEditorViewController: NSViewController, NSTextFieldD
         }
     }
 
+    func controlTextDidChange(_ obj: Notification) {
+        if !errorLabel.isHidden {
+            clearError()
+        }
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             handleSave()
@@ -1214,6 +1554,9 @@ private final class PinboardEditorViewController: NSViewController, NSTextFieldD
         guard all.indices.contains(sender.tag) else { return }
         selectedColor = all[sender.tag]
         updateSwatchSelection()
+        if !errorLabel.isHidden {
+            clearError()
+        }
     }
 
     private func updateSwatchSelection() {
@@ -1228,14 +1571,64 @@ private final class PinboardEditorViewController: NSViewController, NSTextFieldD
         }
     }
 
+    private func showError(_ message: String) {
+        errorLabel.stringValue = message
+        errorLabel.isHidden = false
+        relayout()
+        NSSound.beep()
+    }
+
+    private func clearError() {
+        errorLabel.stringValue = ""
+        errorLabel.isHidden = true
+        relayout()
+    }
+
+    private func relayout() {
+        saveButton.frame = NSRect(x: 192, y: 12, width: 72, height: 28)
+        cancelButton.frame = NSRect(x: 114, y: 12, width: 72, height: 28)
+
+        var cursorY: CGFloat = 46
+        if !errorLabel.isHidden {
+            errorLabel.frame = NSRect(x: 16, y: cursorY, width: 248, height: 30)
+            cursorY += 34
+        }
+
+        if let deleteButton {
+            deleteButton.frame = NSRect(x: 16, y: cursorY, width: 128, height: 24)
+            cursorY += 32
+        }
+
+        var x: CGFloat = 16
+        for color in PinboardColor.allCases {
+            swatchButtons[color]?.frame = NSRect(x: x, y: cursorY, width: 24, height: 24)
+            x += 32
+        }
+        cursorY += 34
+
+        nameField.frame = NSRect(x: 16, y: cursorY, width: 248, height: 24)
+        cursorY += 32
+
+        headingLabel.frame = NSRect(x: 16, y: cursorY, width: 248, height: 18)
+        cursorY += 30
+
+        let targetSize = NSSize(width: Self.popoverWidth, height: cursorY)
+        view.frame = NSRect(origin: .zero, size: targetSize)
+        preferredContentSize = targetSize
+    }
+
     @objc private func handleSave() {
         let trimmed = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            NSSound.beep()
+            showError(L10n.text("Please enter a pinboard name.", zh: "请输入分类名称。"))
             return
         }
-        onSave(trimmed, selectedColor)
-        onClose()
+        switch onSave(trimmed, selectedColor) {
+        case .success:
+            onClose()
+        case .failure(let error):
+            showError(L10n.text("Save failed: \(error.localizedDescription)", zh: "保存失败：\(error.localizedDescription)"))
+        }
     }
 
     @objc private func handleCancel() {
@@ -1243,23 +1636,53 @@ private final class PinboardEditorViewController: NSViewController, NSTextFieldD
     }
 
     @objc private func handleDelete() {
-        onDelete?()
+        // Close the popover before presenting any modal delete confirmation alert so they never overlap.
+        let deleteAction = onDelete
         onClose()
+        deleteAction?()
     }
 }
 
-/// Inline popover controller providing a monospaced editor for modifying text, code, or link items in place.
+/// Inline popover controller providing a monospaced editor for modifying text, code, link, or rich-text items in place.
+/// Displays a plain-text conversion notice for `.richText` entries and retains user edits with an inline error on save failure.
 @MainActor
-private final class TextEditorViewController: NSViewController {
+private final class TextEditorViewController: NSViewController, NSTextViewDelegate {
+    private static let popoverWidth: CGFloat = 420
+
     private let initialText: String
     private let itemTitle: String
-    private let onSave: (String) -> Void
+    private let isRichText: Bool
+    private let onSave: (String) -> Result<Void, Error>
     private let onClose: () -> Void
-    private let textView = NSTextView()
 
-    init(title: String, initialText: String, onSave: @escaping (String) -> Void, onClose: @escaping () -> Void) {
+    private let headingLabel = NSTextField(labelWithString: "")
+    private let richTextNoticeView = NSView()
+    private let richTextNoticeIcon = NSImageView()
+    private let richTextNoticeLabel = NSTextField(labelWithString: "")
+    private let scrollView = NSScrollView()
+    private let textView = NSTextView()
+    private let errorLabel = NSTextField(wrappingLabelWithString: "")
+    private let hintLabel = NSTextField(labelWithString: "")
+    private let saveButton = NSButton(title: "", target: nil, action: nil)
+    private let cancelButton = NSButton(title: "", target: nil, action: nil)
+
+    /// Creates a plain-text editor popover controller.
+    /// - Parameters:
+    ///   - title: Display title of the clipboard item being edited.
+    ///   - initialText: Existing plain-text payload loaded into the editor.
+    ///   - isRichText: When `true`, shows an inline warning that saving strips original rich formatting.
+    ///   - onSave: Persistence callback returning `.success(())` to dismiss or `.failure(error)` to retain edits inline.
+    ///   - onClose: Callback that dismisses the hosting `NSPopover`.
+    init(
+        title: String,
+        initialText: String,
+        isRichText: Bool,
+        onSave: @escaping (String) -> Result<Void, Error>,
+        onClose: @escaping () -> Void
+    ) {
         self.itemTitle = title
         self.initialText = initialText
+        self.isRichText = isRichText
         self.onSave = onSave
         self.onClose = onClose
         super.init(nibName: nil, bundle: nil)
@@ -1271,50 +1694,86 @@ private final class TextEditorViewController: NSViewController {
     }
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 260))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: Self.popoverWidth, height: 260))
         self.view = root
 
-        let heading = NSTextField(labelWithString: L10n.text("Edit — \(itemTitle)", zh: "编辑 — \(itemTitle)"))
-        heading.font = .systemFont(ofSize: 13, weight: .semibold)
-        heading.lineBreakMode = .byTruncatingTail
-        heading.frame = NSRect(x: 16, y: 230, width: 388, height: 18)
-        root.addSubview(heading)
+        headingLabel.stringValue = L10n.text("Edit — \(itemTitle)", zh: "编辑 — \(itemTitle)")
+        headingLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        headingLabel.lineBreakMode = .byTruncatingTail
+        root.addSubview(headingLabel)
 
-        let scroll = NSScrollView(frame: NSRect(x: 16, y: 50, width: 388, height: 172))
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
+        richTextNoticeView.wantsLayer = true
+        richTextNoticeView.layer?.cornerRadius = 6
+        richTextNoticeView.layer?.cornerCurve = .continuous
+        richTextNoticeView.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.14).cgColor
+        richTextNoticeView.layer?.borderWidth = 0.5
+        richTextNoticeView.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.32).cgColor
+        richTextNoticeView.isHidden = !isRichText
+        root.addSubview(richTextNoticeView)
+
+        richTextNoticeIcon.image = NSImage(
+            systemSymbolName: "exclamationmark.triangle.fill",
+            accessibilityDescription: "Rich text warning"
+        )?.withSymbolConfiguration(.init(pointSize: 10.5, weight: .semibold))
+        richTextNoticeIcon.contentTintColor = .systemOrange
+        richTextNoticeView.addSubview(richTextNoticeIcon)
+
+        richTextNoticeLabel.stringValue = L10n.text(
+            "Saving converts to plain text; original rich formatting will be removed.",
+            zh: "保存后将转为纯文本，原富文本格式将被移除。"
+        )
+        richTextNoticeLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        richTextNoticeLabel.textColor = .labelColor
+        richTextNoticeLabel.lineBreakMode = .byTruncatingTail
+        richTextNoticeLabel.maximumNumberOfLines = 1
+        richTextNoticeView.addSubview(richTextNoticeLabel)
+
+        scrollView.hasVerticalScroller = true
+        scrollView.borderType = .bezelBorder
 
         textView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         textView.isRichText = false
+        textView.allowsUndo = true
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
+        textView.delegate = self
         textView.string = initialText
         textView.frame = NSRect(x: 0, y: 0, width: 388, height: 172)
-        scroll.documentView = textView
-        root.addSubview(scroll)
+        scrollView.documentView = textView
+        root.addSubview(scrollView)
 
-        let hint = NSTextField(labelWithString: L10n.text("⌘↩ Save", zh: "⌘↩ 保存"))
-        hint.font = .systemFont(ofSize: 11, weight: .regular)
-        hint.textColor = .secondaryLabelColor
-        hint.frame = NSRect(x: 16, y: 18, width: 120, height: 16)
-        root.addSubview(hint)
+        errorLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        errorLabel.textColor = .systemRed
+        errorLabel.maximumNumberOfLines = 2
+        errorLabel.lineBreakMode = .byTruncatingTail
+        errorLabel.isHidden = true
+        root.addSubview(errorLabel)
 
-        let saveButton = NSButton(title: L10n.text("Save", zh: "保存"), target: self, action: #selector(handleSave))
+        hintLabel.stringValue = L10n.text("⌘↩ Save", zh: "⌘↩ 保存")
+        hintLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        hintLabel.textColor = .secondaryLabelColor
+        root.addSubview(hintLabel)
+
+        saveButton.title = L10n.text("Save", zh: "保存")
+        saveButton.target = self
+        saveButton.action = #selector(handleSave)
         saveButton.bezelStyle = .rounded
         saveButton.keyEquivalent = "\r"
         saveButton.keyEquivalentModifierMask = .command
-        saveButton.frame = NSRect(x: 332, y: 12, width: 72, height: 28)
         root.addSubview(saveButton)
 
-        let cancelButton = NSButton(title: L10n.text("Cancel", zh: "取消"), target: self, action: #selector(handleCancel))
+        cancelButton.title = L10n.text("Cancel", zh: "取消")
+        cancelButton.target = self
+        cancelButton.action = #selector(handleCancel)
         cancelButton.bezelStyle = .rounded
         cancelButton.keyEquivalent = "\u{1b}"
-        cancelButton.frame = NSRect(x: 254, y: 12, width: 72, height: 28)
         root.addSubview(cancelButton)
+
+        relayout()
     }
 
     override func viewDidAppear() {
@@ -1329,9 +1788,56 @@ private final class TextEditorViewController: NSViewController {
         popoverWindow.makeFirstResponder(textView)
     }
 
+    func textDidChange(_ notification: Notification) {
+        if !errorLabel.isHidden {
+            errorLabel.stringValue = ""
+            errorLabel.isHidden = true
+            relayout()
+        }
+    }
+
+    private func relayout() {
+        hintLabel.frame = NSRect(x: 16, y: 18, width: 120, height: 16)
+        saveButton.frame = NSRect(x: 332, y: 12, width: 72, height: 28)
+        cancelButton.frame = NSRect(x: 254, y: 12, width: 72, height: 28)
+
+        var cursorY: CGFloat = 50
+        if !errorLabel.isHidden {
+            errorLabel.frame = NSRect(x: 16, y: 46, width: 388, height: 30)
+            cursorY = 82
+        }
+
+        scrollView.frame = NSRect(x: 16, y: cursorY, width: 388, height: 172)
+        cursorY += 180
+
+        if isRichText {
+            richTextNoticeView.frame = NSRect(x: 16, y: cursorY, width: 388, height: 24)
+            richTextNoticeIcon.frame = NSRect(x: 8, y: 6, width: 12, height: 12)
+            richTextNoticeLabel.frame = NSRect(x: 25, y: 4, width: 355, height: 16)
+            cursorY += 30
+        }
+
+        headingLabel.frame = NSRect(x: 16, y: cursorY, width: 388, height: 18)
+        cursorY += 30
+
+        let targetSize = NSSize(width: Self.popoverWidth, height: cursorY)
+        view.frame = NSRect(origin: .zero, size: targetSize)
+        preferredContentSize = targetSize
+    }
+
     @objc private func handleSave() {
-        onSave(textView.string)
-        onClose()
+        switch onSave(textView.string) {
+        case .success:
+            onClose()
+        case .failure(let error):
+            errorLabel.stringValue = L10n.text(
+                "Save failed: \(error.localizedDescription)",
+                zh: "保存失败：\(error.localizedDescription)"
+            )
+            errorLabel.isHidden = false
+            relayout()
+            NSSound.beep()
+        }
     }
 
     @objc private func handleCancel() {
@@ -1340,14 +1846,31 @@ private final class TextEditorViewController: NSViewController {
 }
 
 /// Compact inline popover for renaming a clipboard card without blocking the non-activating shelf.
+/// Retains the entered title and displays an inline error when persistence fails.
 @MainActor
 private final class RenameItemViewController: NSViewController, NSTextFieldDelegate {
-    private let initialTitle: String
-    private let onSave: (String?) -> Void
-    private let onClose: () -> Void
-    private let field = NSTextField()
+    private static let popoverWidth: CGFloat = 280
 
-    init(initialTitle: String, onSave: @escaping (String?) -> Void, onClose: @escaping () -> Void) {
+    private let initialTitle: String
+    private let onSave: (String?) -> Result<Void, Error>
+    private let onClose: () -> Void
+
+    private let headingLabel = NSTextField(labelWithString: "")
+    private let field = NSTextField()
+    private let errorLabel = NSTextField(wrappingLabelWithString: "")
+    private let saveButton = NSButton(title: "", target: nil, action: nil)
+    private let cancelButton = NSButton(title: "", target: nil, action: nil)
+
+    /// Creates a rename popover controller.
+    /// - Parameters:
+    ///   - initialTitle: Current custom title, or empty string if none.
+    ///   - onSave: Persistence callback returning `.success(())` to dismiss or `.failure(error)` to retain edits inline.
+    ///   - onClose: Callback that dismisses the hosting `NSPopover`.
+    init(
+        initialTitle: String,
+        onSave: @escaping (String?) -> Result<Void, Error>,
+        onClose: @escaping () -> Void
+    ) {
         self.initialTitle = initialTitle
         self.onSave = onSave
         self.onClose = onClose
@@ -1360,31 +1883,40 @@ private final class RenameItemViewController: NSViewController, NSTextFieldDeleg
     }
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 108))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: Self.popoverWidth, height: 108))
         self.view = root
 
-        let heading = NSTextField(labelWithString: L10n.text("Rename Item", zh: "重命名条目"))
-        heading.font = .systemFont(ofSize: 13, weight: .semibold)
-        heading.frame = NSRect(x: 16, y: 78, width: 248, height: 18)
-        root.addSubview(heading)
+        headingLabel.stringValue = L10n.text("Rename Item", zh: "重命名条目")
+        headingLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        root.addSubview(headingLabel)
 
         field.placeholderString = L10n.text("Custom title (blank to reset)", zh: "自定义标题（留空恢复默认）")
         field.stringValue = initialTitle
         field.delegate = self
-        field.frame = NSRect(x: 16, y: 46, width: 248, height: 24)
         root.addSubview(field)
 
-        let saveButton = NSButton(title: L10n.text("Save", zh: "保存"), target: self, action: #selector(handleSave))
+        errorLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        errorLabel.textColor = .systemRed
+        errorLabel.maximumNumberOfLines = 2
+        errorLabel.lineBreakMode = .byTruncatingTail
+        errorLabel.isHidden = true
+        root.addSubview(errorLabel)
+
+        saveButton.title = L10n.text("Save", zh: "保存")
+        saveButton.target = self
+        saveButton.action = #selector(handleSave)
         saveButton.bezelStyle = .rounded
         saveButton.keyEquivalent = "\r"
-        saveButton.frame = NSRect(x: 192, y: 10, width: 72, height: 28)
         root.addSubview(saveButton)
 
-        let cancelButton = NSButton(title: L10n.text("Cancel", zh: "取消"), target: self, action: #selector(handleCancel))
+        cancelButton.title = L10n.text("Cancel", zh: "取消")
+        cancelButton.target = self
+        cancelButton.action = #selector(handleCancel)
         cancelButton.bezelStyle = .rounded
         cancelButton.keyEquivalent = "\u{1b}"
-        cancelButton.frame = NSRect(x: 114, y: 10, width: 72, height: 28)
         root.addSubview(cancelButton)
+
+        relayout()
     }
 
     override func viewDidAppear() {
@@ -1400,6 +1932,14 @@ private final class RenameItemViewController: NSViewController, NSTextFieldDeleg
         field.selectText(nil)
     }
 
+    func controlTextDidChange(_ obj: Notification) {
+        if !errorLabel.isHidden {
+            errorLabel.stringValue = ""
+            errorLabel.isHidden = true
+            relayout()
+        }
+    }
+
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
             handleSave()
@@ -1412,14 +1952,263 @@ private final class RenameItemViewController: NSViewController, NSTextFieldDeleg
         return false
     }
 
+    private func relayout() {
+        saveButton.frame = NSRect(x: 192, y: 10, width: 72, height: 28)
+        cancelButton.frame = NSRect(x: 114, y: 10, width: 72, height: 28)
+
+        var cursorY: CGFloat = 46
+        if !errorLabel.isHidden {
+            errorLabel.frame = NSRect(x: 16, y: 42, width: 248, height: 30)
+            cursorY = 76
+        }
+
+        field.frame = NSRect(x: 16, y: cursorY, width: 248, height: 24)
+        cursorY += 32
+
+        headingLabel.frame = NSRect(x: 16, y: cursorY, width: 248, height: 18)
+        cursorY += 30
+
+        let targetSize = NSSize(width: Self.popoverWidth, height: cursorY)
+        view.frame = NSRect(origin: .zero, size: targetSize)
+        preferredContentSize = targetSize
+    }
+
     @objc private func handleSave() {
         let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        onSave(trimmed.isEmpty ? nil : trimmed)
-        onClose()
+        switch onSave(trimmed.isEmpty ? nil : trimmed) {
+        case .success:
+            onClose()
+        case .failure(let error):
+            errorLabel.stringValue = L10n.text(
+                "Rename failed: \(error.localizedDescription)",
+                zh: "重命名失败：\(error.localizedDescription)"
+            )
+            errorLabel.isHidden = false
+            relayout()
+            NSSound.beep()
+        }
     }
 
     @objc private func handleCancel() {
         onClose()
+    }
+}
+
+/// Top-left coordinate root view simplifying popover layout calculations and handling `Esc` dismissal.
+private final class FlippedPopoverView: NSView {
+    var onCancel: (() -> Void)?
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancel?()
+    }
+}
+
+/// Compact clickable monospaced token pill used inside the search filter syntax cheat sheet.
+private final class SyntaxTokenButton: NSButton {
+    let token: String
+    private var isHovered: Bool = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    /// Creates a clickable search syntax token chip.
+    /// - Parameter token: Filter token inserted into the shelf search bar on click (e.g. `type:code`).
+    init(token: String) {
+        self.token = token
+        super.init(frame: .zero)
+        isBordered = false
+        bezelStyle = .regularSquare
+        setButtonType(.momentaryChange)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+        font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        updateStyle()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateStyle()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        guard !isHovered else { return }
+        isHovered = true
+        updateStyle()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        guard isHovered else { return }
+        isHovered = false
+        updateStyle()
+    }
+
+    /// Computes a tight button width fitting the monospaced token string with balanced horizontal padding.
+    func preferredChipWidth() -> CGFloat {
+        let resolvedFont = font ?? .monospacedSystemFont(ofSize: 11, weight: .medium)
+        let textW = ceil((token as NSString).size(withAttributes: [.font: resolvedFont]).width)
+        return textW + 16
+    }
+
+    private func updateStyle() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let accent = NSColor.controlAccentColor
+            if isHovered {
+                layer?.backgroundColor = accent.withAlphaComponent(isDark ? 0.26 : 0.14).cgColor
+                layer?.borderColor = accent.withAlphaComponent(isDark ? 0.50 : 0.36).cgColor
+            } else {
+                layer?.backgroundColor = Theme.pillBackgroundColor.cgColor
+                layer?.borderColor = Theme.pillBorderColor.cgColor
+            }
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .medium),
+                .foregroundColor: isHovered ? accent : NSColor.labelColor
+            ]
+            attributedTitle = NSAttributedString(string: token, attributes: attrs)
+        }
+    }
+}
+
+/// Non-intrusive search filter syntax cheat sheet popover with clickable tokens that append
+/// directly to the shelf search field and trigger live filtering.
+@MainActor
+private final class SearchSyntaxPopoverViewController: NSViewController {
+    private static let popoverWidth: CGFloat = 324
+
+    private let appSuggestions: [String]
+    private let onSelectToken: (String) -> Void
+    private let onClose: () -> Void
+
+    /// Creates the syntax cheat sheet popover controller.
+    /// - Parameters:
+    ///   - appSuggestions: Up to 2 single-word source app suggestions derived from recent history.
+    ///   - onSelectToken: Invoked when the user clicks a syntax token chip.
+    ///   - onClose: Callback dismissing the hosting `NSPopover`.
+    init(
+        appSuggestions: [String],
+        onSelectToken: @escaping (String) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.appSuggestions = appSuggestions
+        self.onSelectToken = onSelectToken
+        self.onClose = onClose
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func loadView() {
+        let root = FlippedPopoverView(frame: NSRect(x: 0, y: 0, width: Self.popoverWidth, height: 220))
+        root.onCancel = { [weak self] in
+            self?.onClose()
+        }
+        self.view = root
+
+        let padX: CGFloat = 14
+        let contentW = Self.popoverWidth - padX * 2
+        var cursorY: CGFloat = 12
+
+        let titleLabel = NSTextField(labelWithString: L10n.text("Search Filter Syntax", zh: "搜索过滤语法"))
+        titleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        titleLabel.frame = NSRect(x: padX, y: cursorY, width: contentW, height: 17)
+        root.addSubview(titleLabel)
+        cursorY += 18
+
+        let subtitleLabel = NSTextField(labelWithString: L10n.text(
+            "Click any tag to append and filter live",
+            zh: "点选标签追加到搜索框并实时过滤"
+        ))
+        subtitleLabel.font = .systemFont(ofSize: 10.5, weight: .regular)
+        subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.frame = NSRect(x: padX, y: cursorY, width: contentW, height: 15)
+        root.addSubview(subtitleLabel)
+        cursorY += 22
+
+        // Build source app token row always including `app:Safari` plus recent single-word apps.
+        var appTokens: [String] = ["app:Safari"]
+        for name in appSuggestions {
+            let candidate = "app:\(name)"
+            if !appTokens.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
+                appTokens.append(candidate)
+            }
+            if appTokens.count >= 3 { break }
+        }
+
+        let sections: [(heading: String, tokens: [String])] = [
+            (L10n.text("Type", zh: "内容类型"), ["type:code", "type:text", "type:link", "type:image", "type:color", "type:file", "type:rich"]),
+            (L10n.text("Pinned", zh: "固定状态"), ["is:pinned"]),
+            (L10n.text("Source App", zh: "来源应用"), appTokens),
+            (L10n.text("Date Range", zh: "时间范围"), ["date:today", "date:yesterday", "date:7d", "date:30d"])
+        ]
+
+        let chipH: CGFloat = 22
+        let chipGapX: CGFloat = 6
+        let chipGapY: CGFloat = 6
+
+        for section in sections {
+            let sectionLabel = NSTextField(labelWithString: section.heading)
+            sectionLabel.font = .systemFont(ofSize: 10.5, weight: .semibold)
+            sectionLabel.textColor = .secondaryLabelColor
+            sectionLabel.frame = NSRect(x: padX, y: cursorY, width: contentW, height: 14)
+            root.addSubview(sectionLabel)
+            cursorY += 18
+
+            var x = padX
+            for token in section.tokens {
+                let chip = SyntaxTokenButton(token: token)
+                let chipW = min(contentW, chip.preferredChipWidth())
+                if x > padX && x + chipW > padX + contentW {
+                    x = padX
+                    cursorY += chipH + chipGapY
+                }
+                chip.frame = NSRect(x: x, y: cursorY, width: chipW, height: chipH)
+                chip.target = self
+                chip.action = #selector(handleTokenClicked(_:))
+                root.addSubview(chip)
+                x += chipW + chipGapX
+            }
+            cursorY += chipH + 10
+        }
+
+        cursorY += 4
+        let size = NSSize(width: Self.popoverWidth, height: cursorY)
+        root.frame = NSRect(origin: .zero, size: size)
+        preferredContentSize = size
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        onClose()
+    }
+
+    @objc private func handleTokenClicked(_ sender: SyntaxTokenButton) {
+        onSelectToken(sender.token)
     }
 }
 
@@ -1433,8 +2222,21 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     public var onRequestOpenSettings: (() -> Void)?
     /// Invoked when the user presses Space / `⌘Y` or selects Quick Look on a card.
     public var onRequestQuickLook: ((ClipboardItem) -> Void)?
+    /// Invoked when the shelf needs any active Quick Look preview window closed (for example, before pasting from preview).
+    public var onRequestCloseQuickLook: (() -> Void)?
     /// Invoked to surface brief notifications outside the shelf when the panel is hidden.
     public var onToast: ((String) -> Void)?
+    /// Invoked when a direct-paste attempt falls back to clipboard-only because Accessibility is not granted.
+    public var onAccessibilityRequired: (() -> Void)?
+    /// Optional screen selection provider consulted before falling back to the display under the mouse cursor.
+    public var preferredScreenProvider: (() -> NSScreen?)?
+
+    /// Current screen frame of the shelf panel (used to position auxiliary windows without overlap).
+    public var panelFrame: NSRect { panel.frame }
+    /// Screen currently hosting the shelf panel.
+    public var panelScreen: NSScreen? { panel.screen ?? resolvedTargetScreen() }
+    /// Window level assigned to the shelf panel.
+    public var windowLevel: NSWindow.Level { panel.level }
 
     private let store: ClipJetStore
     private let pasteService: PasteService
@@ -1450,6 +2252,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     private let topBarView = NSView()
     private let searchPillContainer = NSView()
     private let searchField = NSSearchField()
+    private let searchSyntaxHelpButton = ToolbarIconButton()
     private let tabScrollView = HorizontalScrollView()
     private let tabContainerView = NSView()
     private var tabButtons: [PillButton] = []
@@ -1463,6 +2266,8 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
     // Filter chip row
     private let filterRowView = NSView()
+    private let typeChipScrollView = HorizontalScrollView()
+    private let typeChipContainerView = NSView()
     private var typeChipButtons: [ClipboardItemType?: PillButton] = [:]
     private let filterSeparator = NSView()
     private let datePopup = FilterPopUpButton(frame: .zero, pullsDown: false)
@@ -1470,6 +2275,18 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     private let jumpToHistoryButton = NSButton(title: "", target: nil, action: nil)
     private let resetFiltersButton = NSButton(title: "", target: nil, action: nil)
     private let filterDivider = NSView()
+
+    // Inline Accessibility guidance banner shown while direct paste lacks permission
+    private let accessibilityBannerView = NSView()
+    private let accessibilityBannerIcon = NSImageView()
+    private let accessibilityBannerLabel = NSTextField(labelWithString: "")
+    private let accessibilityGrantButton = NSButton(title: "", target: nil, action: nil)
+    private let accessibilityDismissButton = NSButton(title: "", target: nil, action: nil)
+    private let accessibilityBannerDivider = NSView()
+    private var isAccessibilityBannerVisible: Bool = false
+    private var accessibilityBannerDismissed: Bool = false
+    private var lastKnownAccessibilityTrusted: Bool?
+    private static let accessibilityBannerHeight: CGFloat = 28
 
     // Virtualized card strip + empty state
     private let stripScrollView = HorizontalScrollView()
@@ -1485,10 +2302,44 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     private let hintLabel = NSTextField(labelWithString: "")
     private let selectionSummaryLabel = NSTextField(labelWithString: "")
 
-    // Floating toast HUD
+    // Floating toast HUD (supports brief info messages and interactive 5-second Undo actions)
     private let toastView = NSView()
     private let toastLabel = NSTextField(labelWithString: "")
-    private var toastDismissWorkItem: DispatchWorkItem?
+    private let toastActionButton = FirstMouseToastButton(title: "", target: nil, action: nil)
+    nonisolated(unsafe) private var toastDismissWorkItem: DispatchWorkItem?
+    private var toastActionHandler: (() -> Void)?
+    private var isShowingUndoToast: Bool = false
+    private var toastGeneration: UInt64 = 0
+
+    // Soft-delete undo buffer (5-second delayed physical deletion; persists across shelf hide/show until commit)
+    private var pendingDeletionIDs: Set<Int64> = []
+    private var pendingDeletionOrderedIDs: [Int64] = []
+    private var pendingDeletedItems: [Int64: ClipboardItem] = [:]
+    private var pendingDeletionDeadline: Date?
+    nonisolated(unsafe) private var pendingDeletionCommitWorkItem: DispatchWorkItem?
+    private static let undoDeletionWindow: TimeInterval = 5.0
+
+    // Search debounce timer (50ms) to avoid synchronous store queries on every rapid keystroke
+    nonisolated(unsafe) private var searchDebounceWorkItem: DispatchWorkItem?
+    private static let searchDebounceDelay: TimeInterval = 0.05
+
+    /// Minimal pinboard visual identity tracked per card to detect name/color changes without full rebuilds.
+    private struct PinboardVisualKey: Equatable {
+        let id: Int64
+        let name: String
+        let color: PinboardColor
+    }
+
+    /// Snapshot of all visual inputs rendered into a mounted `CardView` for zero-flicker incremental reuse.
+    private struct CardRenderSnapshot: Equatable {
+        let item: ClipboardItem
+        let matchedPinboards: [PinboardVisualKey]
+        let activePinboardID: Int64?
+        let renderEpoch: UInt64
+    }
+
+    private var renderedCardSnapshots: [ObjectIdentifier: CardRenderSnapshot] = [:]
+    private var cardRenderEpoch: UInt64 = 0
 
     // Popovers and transient menus
     private var activePopover: NSPopover?
@@ -1500,6 +2351,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
     nonisolated(unsafe) private var menuBeginObserver: NSObjectProtocol?
     nonisolated(unsafe) private var menuEndObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenParamsObserver: NSObjectProtocol?
     private var activeMenuDepth: Int = 0
 
     // Runtime state
@@ -1513,6 +2365,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     private var lastTabSignature: (pinboards: [Pinboard], isChinese: Bool)?
     private var lastAppFacetsSignature: (facets: [SourceAppFacet], isChinese: Bool)?
     private var filterPopupsStartX: CGFloat = 0
+    private var filterPopupsMaxX: CGFloat = 0
     private var scope: ShelfScope = .history
     private var activeTypes: Set<ClipboardItemType> = []
     private var activeDateRange: DateRangeFilter = .all
@@ -1521,8 +2374,20 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     private var selectionAnchorIndex: Int = 0
     private var selectedIDs: Set<Int64> = []
     private var animationGeneration: UInt64 = 0
+    private var lastHiddenAt: Date?
+    private var nextPageOffset: Int = 0
+    private var hasMorePages: Bool = false
+    private var isLoadingNextPage: Bool = false
+    private var contextWindowAnchorID: Int64?
+    private var isInContextWindowMode: Bool { contextWindowAnchorID != nil }
+    private var isCardDragActive: Bool = false
+    private var stackBadgeCount: Int = 0
+    private var stackIsRecording: Bool = false
 
     private static let slideAnimationKey = "clipjet.shelf.slide"
+    private static let idleScopeResetInterval: TimeInterval = 60.0
+    private static let initialPageSize: Int = 500
+    private static let paginationStepSize: Int = 200
 
     /// True while the floating shelf drawer is visible on screen.
     public var isVisible: Bool {
@@ -1563,6 +2428,9 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     }
 
     deinit {
+        toastDismissWorkItem?.cancel()
+        searchDebounceWorkItem?.cancel()
+        pendingDeletionCommitWorkItem?.cancel()
         if let monitor = localKeyMonitor {
             NSEvent.removeMonitor(monitor)
         }
@@ -1581,6 +2449,9 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         if let observer = menuEndObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let observer = screenParamsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     // MARK: - Public Controls
@@ -1594,18 +2465,31 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
     }
 
-    /// Displays the shelf anchored to the screen currently containing the mouse cursor,
-    /// always selecting the newest entry at the leading edge (`x = 0`) and animating via GPU layer compositing.
+    /// Displays the shelf anchored to the preferred screen (via `preferredScreenProvider` or the screen under the mouse),
+    /// auto-resetting stale non-history tabs or context-window mode after 60 seconds idle, and animating via GPU layer compositing.
     public func show() {
         if let frontmost = NSWorkspace.shared.frontmostApplication,
            frontmost.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousActiveApp = frontmost
         }
 
+        // Return to default History after >60s idle when left on another tab or in history context mode.
+        if let hiddenAt = lastHiddenAt,
+           Date().timeIntervalSince(hiddenAt) > Self.idleScopeResetInterval {
+            if scope != .history || isInContextWindowMode {
+                scope = .history
+                clearContextWindowMode()
+            }
+        }
+
         settings = store.settings()
+        cancelPendingSearchDebounce()
+        // Bump render epoch once per shelf presentation so relative timestamps refresh cleanly.
+        cardRenderEpoch &+= 1
+        refreshAccessibilityBannerState()
         applyAppearanceToChrome(rebuildTabs: false)
 
-        guard let targetScreen = screenContainingMouse() else { return }
+        guard let targetScreen = resolvedTargetScreen() else { return }
         let targetFrame = visiblePanelFrame(on: targetScreen)
 
         animationGeneration &+= 1
@@ -1621,12 +2505,16 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
         layoutShelfContent(updateStrip: false)
 
-        // Stage 2: Force selection to newest entry (index 0) and reset horizontal scroll to x = 0 before binding visible cards.
-        reloadDataInternal(preserveSelection: false, resetScrollToLeading: true)
-        activeIndex = 0
-        selectionAnchorIndex = 0
-        selectedIDs = items.first.map { [$0.id] } ?? []
-        stripView.scrollToLeadingEdge()
+        // Stage 2: Bind visible cards — reset to newest item in normal browsing, or preserve centered anchor in active context mode.
+        if isInContextWindowMode {
+            reloadDataInternal(preserveSelection: true, resetScrollToLeading: false)
+        } else {
+            reloadDataInternal(preserveSelection: false, resetScrollToLeading: true)
+            activeIndex = 0
+            selectionAnchorIndex = 0
+            selectedIDs = items.first.map { [$0.id] } ?? []
+            stripView.scrollToLeadingEdge()
+        }
 
         // Stage 3: Present immediately or with a lightweight 0.12s GPU-composited alpha + micro-translation entrance.
         if settings.instantShowNoAnimation {
@@ -1659,16 +2547,29 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
                 }
             }
         }
+
+        // If soft-deleted items are still within their 5-second undo window, restore the interactive Undo toast.
+        if !pendingDeletionIDs.isEmpty,
+           let deadline = pendingDeletionDeadline {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining > 0.2 {
+                showUndoDeletionToast(remainingDuration: remaining)
+            }
+        }
     }
 
     /// Hides the shelf gracefully, closes active popovers, and removes active keyboard and outside-click monitors.
+    /// Keeps any active 5-second soft-delete commit timer running so pending deletions flush silently on expiry
+    /// or remain undoable if the user reopens the shelf before the timer elapses.
     /// - Parameter immediate: When `true`, orders the panel out synchronously with zero delay (required before direct paste).
     public func hide(immediate: Bool = false) {
         guard isPanelShown || panel.isVisible else { return }
         // Mark hidden before closing popovers so `popoverDidClose` does not restore focus to the dismissing shelf.
         isPanelShown = false
-        toastDismissWorkItem?.cancel()
-        toastDismissWorkItem = nil
+        lastHiddenAt = Date()
+        setDropTargetsHighlighted(false)
+        cancelPendingSearchDebounce()
+        dismissToastImmediately()
         removeEventMonitors()
         activePopover?.close()
         activePopover = nil
@@ -1707,6 +2608,109 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
     }
 
+    /// Updates the Paste Stack toolbar button badge count and live recording indicator.
+    /// - Parameters:
+    ///   - count: Number of items currently queued in the Paste Stack (`<= 0` hides the numeric badge).
+    ///   - isRecording: Whether automatic Paste Stack capture/recording mode is active (prioritizes the red recording dot).
+    public func updateStackBadge(count: Int, isRecording: Bool) {
+        stackBadgeCount = max(0, count)
+        stackIsRecording = isRecording
+        stackButton.setBadge(count: stackBadgeCount, isRecording: stackIsRecording)
+        if stackIsRecording {
+            stackButton.baseTintColor = .systemRed.withAlphaComponent(0.92)
+            stackButton.hoverTintColor = .systemRed
+        } else {
+            stackButton.baseTintColor = .secondaryLabelColor
+            stackButton.hoverTintColor = .labelColor
+        }
+        updateStackButtonTooltip()
+    }
+
+    /// Restores key focus to the shelf card strip after an auxiliary Quick Look preview closes,
+    /// doing nothing if the shelf is no longer visible.
+    public func restoreKeyFocusAfterPreview() {
+        guard isVisible else { return }
+        panel.makeKey()
+        panel.makeFirstResponder(stripView)
+        updateSearchPillFocusState()
+    }
+
+    /// Moves the shelf's active card selection by `delta` steps, scrolls it into view (loading the next page
+    /// when approaching the trailing edge), and returns the newly selected item for synchronized preview stepping.
+    /// - Parameter delta: Signed card step offset (e.g. `-1` for previous, `+1` for next).
+    /// - Returns: The newly focused `ClipboardItem`, or `nil` when the shelf has no items.
+    public func stepSelectionForPreview(delta: Int) -> ClipboardItem? {
+        flushPendingSearchIfNeeded()
+        guard !items.isEmpty else { return nil }
+        if delta > 0, !isInContextWindowMode, hasMorePages, activeIndex + delta >= items.count - 2 {
+            loadNextPage()
+        }
+        let targetIndex = min(max(activeIndex + delta, 0), items.count - 1)
+        moveSelection(to: targetIndex, extending: false)
+        return items.indices.contains(activeIndex) ? items[activeIndex] : nil
+    }
+
+    /// Dismisses any active preview and shelf panel, resets transient filters, and pastes `item` directly into
+    /// the previously active application.
+    /// - Parameters:
+    ///   - item: Clipboard item selected inside Quick Look preview.
+    ///   - plainTextOnly: When `true`, strips rich formatting and pastes plain text only.
+    public func pasteItemFromPreview(_ item: ClipboardItem, plainTextOnly: Bool) {
+        onRequestCloseQuickLook?()
+        let targetApp = previousActiveApp
+        let directPaste = settings.directPasteEnabled
+        let playSound = settings.soundEffectsEnabled
+        hide(immediate: true)
+        resetTransientFiltersAfterPaste()
+
+        guard let payload = store.materialize(itemID: item.id) else { return }
+        pasteService.paste(
+            payload,
+            plainTextOnly: plainTextOnly,
+            directPaste: directPaste,
+            targetApp: targetApp,
+            playSound: playSound
+        ) { [weak self] outcome in
+            Task { @MainActor in
+                self?.reportPasteOutcome(outcome, plainText: plainTextOnly)
+            }
+        }
+    }
+
+    /// Immediately commits any soft-deleted cards awaiting the 5-second undo window to persistent storage.
+    /// Safe to invoke before application shutdown (`StatusBarController.shutdown()`) or history clearing;
+    /// performs a no-op when no deletions are pending.
+    public func flushPendingDeletions() {
+        pendingDeletionCommitWorkItem?.cancel()
+        pendingDeletionCommitWorkItem = nil
+        pendingDeletionDeadline = nil
+
+        guard !pendingDeletionOrderedIDs.isEmpty else {
+            pendingDeletionIDs.removeAll()
+            pendingDeletedItems.removeAll()
+            return
+        }
+
+        let idsToDelete = pendingDeletionOrderedIDs
+        pendingDeletionIDs.removeAll()
+        pendingDeletionOrderedIDs.removeAll()
+        pendingDeletedItems.removeAll()
+
+        if isShowingUndoToast {
+            dismissToastImmediately()
+        }
+
+        do {
+            try store.deleteItems(ids: idsToDelete)
+        } catch {
+            // Re-sync visible shelf state if physical deletion failed so items do not remain ghost-hidden.
+            if isVisible {
+                reloadDataInternal(preserveSelection: true, resetScrollToLeading: false)
+            }
+            showToast(L10n.text("Delete failed: \(error.localizedDescription)", zh: "删除失败：\(error.localizedDescription)"))
+        }
+    }
+
     /// Re-queries pinboards, cached source-app facets, and matching items, optionally keeping current selection.
     /// - Parameter preserveSelection: When `true`, attempts to keep the previously selected item IDs.
     public func reloadData(preserveSelection: Bool = false) {
@@ -1715,15 +2719,39 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         reloadDataInternal(preserveSelection: preserveSelection, resetScrollToLeading: !preserveSelection)
     }
 
-    /// Performs the hot-path shelf query using zero-disk-I/O cached source-app facets and updates mounted cards.
+    /// Performs the hot-path shelf query using zero-disk-I/O cached source-app facets and reconciles mounted cards incrementally.
     /// - Parameters:
     ///   - preserveSelection: When `true`, preserves existing selected item IDs if still present.
     ///   - resetScrollToLeading: When `true`, resets horizontal scroll origin to `x = 0` before mounting cards.
-    private func reloadDataInternal(preserveSelection: Bool, resetScrollToLeading: Bool) {
+    ///   - preferredActiveIndex: Optional target index to focus directly after reload (used after soft deletion).
+    private func reloadDataInternal(
+        preserveSelection: Bool,
+        resetScrollToLeading: Bool,
+        preferredActiveIndex: Int? = nil
+    ) {
+        cancelPendingSearchDebounce()
+
         let previousSelected = preserveSelection ? selectedIDs : []
         let previousActiveID = preserveSelection && items.indices.contains(activeIndex) ? items[activeIndex].id : nil
 
-        pinboards = store.pinboards()
+        var fetchedPinboards = store.pinboards()
+        if !pendingDeletedItems.isEmpty {
+            // Reflect soft-deleted items in top pinboard count badges immediately without mutating SQLite yet.
+            var deltaByPinboard: [Int64: Int] = [:]
+            for deletedItem in pendingDeletedItems.values {
+                for pid in deletedItem.pinboardIDs {
+                    deltaByPinboard[pid, default: 0] += 1
+                }
+            }
+            if !deltaByPinboard.isEmpty {
+                for idx in fetchedPinboards.indices {
+                    if let delta = deltaByPinboard[fetchedPinboards[idx].id] {
+                        fetchedPinboards[idx].itemCount = max(0, fetchedPinboards[idx].itemCount - delta)
+                    }
+                }
+            }
+        }
+        pinboards = fetchedPinboards
         appFacets = store.distinctSourceApps(limit: 25)
 
         // Fall back to History if the active pinboard was deleted externally.
@@ -1734,10 +2762,48 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         syncPinboardTabs()
         syncAppPopup()
 
-        let query = buildSearchQuery()
-        items = store.search(query)
+        // Stage 1: Fetch items either from the active history context window or from paginated search queries.
+        var contextFallbackSelectedIndex: Int?
+        var fetchedItems: [ClipboardItem] = []
 
-        if preserveSelection, !previousSelected.isEmpty {
+        if let anchorID = contextWindowAnchorID {
+            if let context = store.contextWindow(around: anchorID, radius: 50) {
+                fetchedItems = context.items
+                if !pendingDeletionIDs.isEmpty {
+                    fetchedItems.removeAll { pendingDeletionIDs.contains($0.id) }
+                }
+                hasMorePages = false
+                nextPageOffset = fetchedItems.count
+                if let idx = fetchedItems.firstIndex(where: { $0.id == anchorID }) {
+                    contextFallbackSelectedIndex = idx
+                } else if !fetchedItems.isEmpty {
+                    contextFallbackSelectedIndex = min(max(context.selectedIndex, 0), fetchedItems.count - 1)
+                }
+            } else {
+                clearContextWindowMode()
+            }
+        }
+
+        if !isInContextWindowMode {
+            let pageLimit = preserveSelection ? max(Self.initialPageSize, nextPageOffset) : Self.initialPageSize
+            let query = buildSearchQuery(limit: pageLimit + 1, offset: 0)
+            let rawFetched = store.search(query)
+            hasMorePages = rawFetched.count > pageLimit
+            let pageSlice = hasMorePages ? Array(rawFetched.prefix(pageLimit)) : rawFetched
+            nextPageOffset = pageSlice.count
+            fetchedItems = pageSlice
+            if !pendingDeletionIDs.isEmpty {
+                fetchedItems.removeAll { pendingDeletionIDs.contains($0.id) }
+            }
+        }
+        items = fetchedItems
+
+        if let preferredActiveIndex, !items.isEmpty {
+            let clamped = min(max(preferredActiveIndex, 0), items.count - 1)
+            activeIndex = clamped
+            selectionAnchorIndex = clamped
+            selectedIDs = [items[clamped].id]
+        } else if preserveSelection, !previousSelected.isEmpty {
             let validIDs = Set(items.map(\.id))
             selectedIDs = previousSelected.intersection(validIDs)
             if let prevID = previousActiveID, let idx = items.firstIndex(where: { $0.id == prevID }) {
@@ -1746,9 +2812,17 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             } else if let firstID = selectedIDs.first, let idx = items.firstIndex(where: { $0.id == firstID }) {
                 activeIndex = idx
                 selectionAnchorIndex = idx
+            } else if let fallbackIdx = contextFallbackSelectedIndex, items.indices.contains(fallbackIdx) {
+                activeIndex = fallbackIdx
+                selectionAnchorIndex = fallbackIdx
+                selectedIDs = [items[fallbackIdx].id]
             } else {
                 resetSelectionToFirst()
             }
+        } else if let fallbackIdx = contextFallbackSelectedIndex, items.indices.contains(fallbackIdx) {
+            activeIndex = fallbackIdx
+            selectionAnchorIndex = fallbackIdx
+            selectedIDs = [items[fallbackIdx].id]
         } else {
             resetSelectionToFirst()
         }
@@ -1757,6 +2831,11 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         updateCountBadge()
         updateEmptyState()
         updateSelectionSummary()
+
+        // Suppress bounds-change observer churn while reconciling strip geometry and scroll origin atomically.
+        let wasUpdating = isUpdatingLayout
+        isUpdatingLayout = true
+        defer { isUpdatingLayout = wasUpdating }
 
         if resetScrollToLeading {
             stripView.scrollToLeadingEdge()
@@ -1768,11 +2847,80 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             cardWidth: dims.width,
             cardHeight: dims.height,
             stripHeight: max(120, stripScrollView.bounds.height),
-            preserveCells: false
+            mode: .reconcileItems
         )
         if !items.isEmpty && !resetScrollToLeading {
-            stripView.scrollItemIntoView(at: activeIndex, animated: false)
+            let previousOriginX = stripScrollView.contentView.bounds.origin.x
+            if isInContextWindowMode && !preserveSelection {
+                scrollItemCenteredIntoView(at: activeIndex)
+            } else {
+                stripView.scrollItemIntoView(at: activeIndex, animated: false)
+            }
+            if stripScrollView.contentView.bounds.origin.x != previousOriginX {
+                stripView.reloadVisibleCards(in: stripScrollView.contentView.bounds, forceReconfigure: false)
+            }
         }
+    }
+
+    /// Loads the next paginated slice when horizontal scrolling approaches within two cards of the trailing edge.
+    private func maybeLoadNextPageForCurrentViewport() {
+        guard !isInContextWindowMode, hasMorePages, !isLoadingNextPage, !items.isEmpty else { return }
+        let visibleRect = stripScrollView.contentView.bounds
+        let contentWidth = stripView.bounds.width
+        let dims = Theme.cardDimensions(for: settings.cardSize)
+        let threshold = (dims.width + Theme.cardSpacing) * 2.0
+        guard contentWidth - visibleRect.maxX <= threshold else { return }
+        loadNextPage()
+    }
+
+    /// Incrementally appends the next 200 matching items to the strip without resetting scroll position or reloading earlier cards.
+    private func loadNextPage() {
+        guard !isInContextWindowMode, hasMorePages, !isLoadingNextPage else { return }
+        isLoadingNextPage = true
+        defer { isLoadingNextPage = false }
+
+        let step = Self.paginationStepSize
+        let query = buildSearchQuery(limit: step + 1, offset: nextPageOffset)
+        let rawFetched = store.search(query)
+        let moreAvailable = rawFetched.count > step
+        let pageSlice = moreAvailable ? Array(rawFetched.prefix(step)) : rawFetched
+        hasMorePages = moreAvailable
+        nextPageOffset += pageSlice.count
+
+        var existingIDs = Set(items.map(\.id))
+        var appended: [ClipboardItem] = []
+        appended.reserveCapacity(pageSlice.count)
+        for candidate in pageSlice {
+            if !pendingDeletionIDs.contains(candidate.id) && existingIDs.insert(candidate.id).inserted {
+                appended.append(candidate)
+            }
+        }
+
+        guard !appended.isEmpty else {
+            updateCountBadge()
+            return
+        }
+
+        items.append(contentsOf: appended)
+        updateCountBadge()
+
+        let wasUpdating = isUpdatingLayout
+        isUpdatingLayout = true
+        defer { isUpdatingLayout = wasUpdating }
+
+        let dims = Theme.cardDimensions(for: settings.cardSize)
+        stripView.updateLayout(
+            itemCount: items.count,
+            cardWidth: dims.width,
+            cardHeight: dims.height,
+            stripHeight: max(120, stripScrollView.bounds.height),
+            mode: .preserveLayout
+        )
+    }
+
+    /// Exits history context window mode so subsequent reloads query the latest standard history stream.
+    private func clearContextWindowMode() {
+        contextWindowAnchorID = nil
     }
 
     /// Updates appearance mode, language, shelf edge, card size, and animation behavior immediately.
@@ -1781,23 +2929,28 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         self.settings = settings
         lastTabSignature = nil
         lastAppFacetsSignature = nil
+        cardRenderEpoch &+= 1
+        refreshAccessibilityBannerState()
         applyAppearanceToChrome(rebuildTabs: false)
         applyLocalization()
         let dims = Theme.cardDimensions(for: settings.cardSize)
+        let extraBannerH: CGFloat = isAccessibilityBannerVisible ? (Self.accessibilityBannerHeight + 1) : 0
 
-        if isVisible, let screen = screenContainingMouse() ?? panel.screen ?? NSScreen.main {
+        if isVisible, let screen = resolvedTargetScreen() ?? panel.screen ?? NSScreen.main {
             let target = visiblePanelFrame(on: screen)
             if panel.frame != target {
                 panel.setFrame(target, display: true)
             }
         } else {
             var frame = panel.frame
-            if frame.size.height != dims.panelHeight {
-                frame.size.height = dims.panelHeight
+            let targetHeight = dims.panelHeight + extraBannerH
+            if frame.size.height != targetHeight {
+                frame.size.height = targetHeight
                 panel.setFrame(frame, display: false)
             }
         }
 
+        updateStackBadge(count: store.stackEntries().count, isRecording: settings.stackCaptureEnabled)
         syncPinboardTabs(forceRebuild: true)
         syncAppPopup(forceRebuild: true)
         updateEmptyState()
@@ -1805,15 +2958,20 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         layoutShelfContent(updateStrip: false)
 
         if isPanelShown || panel.isVisible {
-            // Rebind and refresh visible cards so syntax-highlighted code and rich previews immediately adopt the new palette/locale.
+            // Reconcile mounted cards in place under the bumped `cardRenderEpoch` so they adopt the new palette/locale/size.
             stripView.updateLayout(
                 itemCount: items.count,
                 cardWidth: dims.width,
                 cardHeight: dims.height,
                 stripHeight: max(120, stripScrollView.bounds.height),
-                preserveCells: false
+                mode: .reconcileItems
             )
             stripView.refreshVisibleAppearances()
+
+            if isShowingUndoToast, !pendingDeletionIDs.isEmpty,
+               let deadline = pendingDeletionDeadline, deadline.timeIntervalSinceNow > 0.2 {
+                showUndoDeletionToast(remainingDuration: deadline.timeIntervalSinceNow)
+            }
         }
     }
 
@@ -1822,12 +2980,19 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             "Search history… (type:code app:Safari date:today)",
             zh: "搜索历史…（支持 type:code app:Safari date:today）"
         )
-        addPinboardButton.toolTip = L10n.text("New Pinboard", zh: "新建分类")
-        stackButton.toolTip = L10n.text("Toggle Paste Stack", zh: "切换粘贴队列")
+        searchSyntaxHelpButton.toolTip = L10n.text("Search filter syntax", zh: "搜索过滤语法速查")
+        addPinboardButton.toolTip = L10n.text("New Pinboard (or drop cards here)", zh: "新建分类（可拖入卡片）")
+        updateStackButtonTooltip()
         settingsButton.toolTip = L10n.text("Settings", zh: "设置")
         quitButton.toolTip = L10n.text("Quit ClipJet (⌘Q)", zh: "退出 ClipJet (⌘Q)")
-        jumpToHistoryButton.title = L10n.text("Jump to History", zh: "定位到历史")
+        updateJumpToHistoryButtonTitle()
         resetFiltersButton.title = L10n.text("Reset Filters", zh: "重置筛选")
+        accessibilityBannerLabel.stringValue = L10n.text(
+            "Direct paste needs Accessibility permission — items currently copy to clipboard only.",
+            zh: "直接粘贴需要辅助功能权限 — 当前仅复制到剪贴板。"
+        )
+        accessibilityGrantButton.title = L10n.text("Grant Access", zh: "前往授权")
+        accessibilityDismissButton.toolTip = L10n.text("Dismiss for this session", zh: "本次会话不再提示")
         refreshShortcutHintText()
 
         typeChipButtons[nil]?.applyTitle(L10n.text("All", zh: "全部"), foreground: .labelColor)
@@ -1852,6 +3017,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         let pairs: [(key: String, label: String)] = [
             ("↩", L10n.text("Paste", zh: "粘贴")),
             ("⇧↩", L10n.text("Plain", zh: "纯文本")),
+            ("↓", L10n.text("Select", zh: "选卡")),
             ("⌘1–9", L10n.text("Quick", zh: "快贴")),
             ("Space", L10n.text("Preview", zh: "预览")),
             ("⌘P", L10n.text("Pin", zh: "固定")),
@@ -1892,9 +3058,59 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             onToast?(message)
             return
         }
+        presentShelfToast(message: message, actionTitle: nil, duration: 1.6, isUndoToast: false, onAction: nil)
+    }
 
+    /// Presents an interactive Undo toast inside the shelf for the active 5-second soft-delete batch.
+    /// - Parameter remainingDuration: Remaining seconds before pending deletions commit physically.
+    private func showUndoDeletionToast(remainingDuration: TimeInterval) {
+        guard isVisible, !pendingDeletionOrderedIDs.isEmpty else { return }
+        let count = pendingDeletionOrderedIDs.count
+        let message = count == 1
+            ? L10n.text("Deleted", zh: "已删除")
+            : L10n.text("Deleted \(count) items", zh: "已删除 \(count) 项")
+        let undoTitle = L10n.text("Undo (⌘Z)", zh: "撤销 (⌘Z)")
+        presentShelfToast(
+            message: message,
+            actionTitle: undoTitle,
+            duration: max(0.3, remainingDuration),
+            isUndoToast: true,
+            onAction: { [weak self] in
+                self?.undoPendingDeletions()
+            }
+        )
+    }
+
+    /// Displays either a plain or interactive rounded HUD pill inside the shelf with generation-guarded auto-dismissal.
+    private func presentShelfToast(
+        message: String,
+        actionTitle: String?,
+        duration: TimeInterval,
+        isUndoToast: Bool,
+        onAction: (() -> Void)?
+    ) {
         toastDismissWorkItem?.cancel()
+        toastDismissWorkItem = nil
+        toastGeneration &+= 1
+        let expectedGen = toastGeneration
+
+        isShowingUndoToast = isUndoToast
         toastLabel.stringValue = message
+
+        if let actionTitle, !actionTitle.isEmpty, let onAction {
+            toastActionHandler = onAction
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: NSColor.white
+            ]
+            toastActionButton.attributedTitle = NSAttributedString(string: actionTitle, attributes: attrs)
+            toastActionButton.isHidden = false
+        } else {
+            toastActionHandler = nil
+            toastActionButton.attributedTitle = NSAttributedString()
+            toastActionButton.isHidden = true
+        }
+
         layoutToast()
 
         toastView.isHidden = false
@@ -1904,24 +3120,66 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
 
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.toastGeneration == expectedGen else { return }
+            let wasPlainInfo = !self.isShowingUndoToast
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.22
                 self.toastView.animator().alphaValue = 0.0
             } completionHandler: { [weak self] in
                 Task { @MainActor in
-                    self?.toastView.isHidden = true
+                    guard let self, self.toastGeneration == expectedGen else { return }
+                    self.toastView.isHidden = true
+                    self.toastActionHandler = nil
+                    self.isShowingUndoToast = false
+
+                    // Restore the interactive Undo toast if a brief info message interrupted an active undo window.
+                    if wasPlainInfo,
+                       self.isVisible,
+                       !self.pendingDeletionIDs.isEmpty,
+                       let deadline = self.pendingDeletionDeadline,
+                       deadline.timeIntervalSinceNow > 0.25 {
+                        self.showUndoDeletionToast(remainingDuration: deadline.timeIntervalSinceNow)
+                    }
                 }
             }
         }
         toastDismissWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    /// Immediately hides the shelf toast HUD without affecting any pending soft-delete commit timer.
+    private func dismissToastImmediately() {
+        toastDismissWorkItem?.cancel()
+        toastDismissWorkItem = nil
+        toastGeneration &+= 1
+        toastActionHandler = nil
+        isShowingUndoToast = false
+        toastView.alphaValue = 0.0
+        toastView.isHidden = true
+    }
+
+    @objc private func handleToastActionClicked() {
+        let action = toastActionHandler
+        action?()
+    }
+
+    /// Cancels any scheduled 50ms search debounce timer without running a reload.
+    private func cancelPendingSearchDebounce() {
+        searchDebounceWorkItem?.cancel()
+        searchDebounceWorkItem = nil
+    }
+
+    /// Synchronously executes a pending debounced search so Enter or keyboard shortcuts always act on fresh results.
+    private func flushPendingSearchIfNeeded() {
+        guard searchDebounceWorkItem != nil else { return }
+        cancelPendingSearchDebounce()
+        reloadData(preserveSelection: false)
     }
 
     // MARK: - Panel & UI Construction
 
     private func configurePanel() {
-        panel.level = .statusBar
+        panel.level = Theme.shelfWindowLevel
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
         panel.isOpaque = false
@@ -1970,6 +3228,17 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         searchField.sendsSearchStringImmediately = true
         searchField.sendsWholeSearchString = false
         searchPillContainer.addSubview(searchField)
+
+        searchSyntaxHelpButton.image = NSImage(
+            systemSymbolName: "questionmark.circle",
+            accessibilityDescription: L10n.text("Search filter syntax", zh: "搜索过滤语法速查")
+        )?.withSymbolConfiguration(.init(pointSize: 12.5, weight: .medium))
+        searchSyntaxHelpButton.baseTintColor = .secondaryLabelColor
+        searchSyntaxHelpButton.hoverTintColor = .labelColor
+        searchSyntaxHelpButton.toolTip = L10n.text("Search filter syntax", zh: "搜索过滤语法速查")
+        searchSyntaxHelpButton.target = self
+        searchSyntaxHelpButton.action = #selector(handleSearchSyntaxHelpClicked(_:))
+        searchPillContainer.addSubview(searchSyntaxHelpButton)
 
         tabScrollView.drawsBackground = false
         tabScrollView.hasHorizontalScroller = false
@@ -2028,6 +3297,16 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         filterRowView.wantsLayer = true
         visualEffectView.addSubview(filterRowView)
 
+        typeChipScrollView.drawsBackground = false
+        typeChipScrollView.hasHorizontalScroller = false
+        typeChipScrollView.hasVerticalScroller = false
+        typeChipScrollView.verticalScrollElasticity = .none
+        typeChipScrollView.horizontalScrollElasticity = .automatic
+        typeChipScrollView.borderType = .noBorder
+        typeChipContainerView.wantsLayer = true
+        typeChipScrollView.documentView = typeChipContainerView
+        filterRowView.addSubview(typeChipScrollView)
+
         let chipOrder: [(ClipboardItemType?, String)] = [
             (nil, L10n.text("All", zh: "全部")),
             (.text, L10n.label(for: .text, short: true)),
@@ -2048,7 +3327,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             chip.target = self
             chip.action = #selector(handleTypeChipClicked(_:))
             typeChipButtons[entry.0] = chip
-            filterRowView.addSubview(chip)
+            typeChipContainerView.addSubview(chip)
         }
 
         filterSeparator.wantsLayer = true
@@ -2092,6 +3371,45 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         filterDivider.wantsLayer = true
         visualEffectView.addSubview(filterDivider)
 
+        // Inline Accessibility permission guidance banner
+        accessibilityBannerView.wantsLayer = true
+        accessibilityBannerView.isHidden = true
+        visualEffectView.addSubview(accessibilityBannerView)
+
+        accessibilityBannerIcon.image = NSImage(
+            systemSymbolName: "exclamationmark.triangle.fill",
+            accessibilityDescription: "Accessibility Required"
+        )?.withSymbolConfiguration(.init(pointSize: 11.5, weight: .semibold))
+        accessibilityBannerIcon.contentTintColor = .systemOrange
+        accessibilityBannerView.addSubview(accessibilityBannerIcon)
+
+        accessibilityBannerLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        accessibilityBannerLabel.textColor = .labelColor
+        accessibilityBannerLabel.lineBreakMode = .byTruncatingTail
+        accessibilityBannerLabel.maximumNumberOfLines = 1
+        accessibilityBannerView.addSubview(accessibilityBannerLabel)
+
+        accessibilityGrantButton.bezelStyle = .rounded
+        accessibilityGrantButton.controlSize = .small
+        accessibilityGrantButton.font = .systemFont(ofSize: 11, weight: .semibold)
+        accessibilityGrantButton.target = self
+        accessibilityGrantButton.action = #selector(handleGrantAccessibilityClicked)
+        accessibilityBannerView.addSubview(accessibilityGrantButton)
+
+        accessibilityDismissButton.isBordered = false
+        accessibilityDismissButton.image = NSImage(
+            systemSymbolName: "xmark",
+            accessibilityDescription: "Dismiss"
+        )?.withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+        accessibilityDismissButton.contentTintColor = .secondaryLabelColor
+        accessibilityDismissButton.target = self
+        accessibilityDismissButton.action = #selector(handleDismissAccessibilityBanner)
+        accessibilityBannerView.addSubview(accessibilityDismissButton)
+
+        accessibilityBannerDivider.wantsLayer = true
+        accessibilityBannerDivider.isHidden = true
+        visualEffectView.addSubview(accessibilityBannerDivider)
+
         // Horizontal card strip
         stripScrollView.drawsBackground = false
         stripScrollView.hasHorizontalScroller = true
@@ -2105,8 +3423,15 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         stripScrollView.documentView = stripView
         visualEffectView.addSubview(stripScrollView)
 
+        stripView.onItemID = { [weak self] index in
+            guard let self, self.items.indices.contains(index) else { return nil }
+            return self.items[index].id
+        }
         stripView.onConfigureCard = { [weak self] card, index, shortcutIndex in
             self?.configureCard(card, at: index, shortcutIndex: shortcutIndex)
+        }
+        stripView.onReuseExistingCard = { [weak self] card, index, shortcutIndex in
+            self?.reuseOrConfigureCard(card, at: index, shortcutIndex: shortcutIndex)
         }
         stripView.onSelectionUpdateCard = { [weak self] card, index, shortcutIndex in
             guard let self, self.items.indices.contains(index) else { return }
@@ -2116,6 +3441,9 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
                 isMultiSelected: self.selectedIDs.contains(item.id) && self.selectedIDs.count > 1,
                 shortcutIndex: shortcutIndex
             )
+        }
+        stripView.onRecycleCard = { [weak self] card in
+            self?.renderedCardSnapshots.removeValue(forKey: ObjectIdentifier(card))
         }
         stripView.onKeyFocusRequested = { [weak self] in
             guard let self else { return }
@@ -2131,6 +3459,18 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             MainActor.assumeIsolated {
                 guard let self, !self.isUpdatingLayout else { return }
                 self.stripView.reloadVisibleCards(in: self.stripScrollView.contentView.bounds, forceReconfigure: false)
+                self.maybeLoadNextPageForCurrentViewport()
+            }
+        }
+
+        // Re-anchor and relayout the shelf whenever display resolution, Dock visibility, or monitor topology changes.
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleScreenParametersChanged()
             }
         }
 
@@ -2209,7 +3549,18 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         toastLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         toastLabel.textColor = .white
         toastLabel.alignment = .center
+        toastLabel.lineBreakMode = .byTruncatingTail
         toastView.addSubview(toastLabel)
+
+        toastActionButton.isBordered = false
+        toastActionButton.wantsLayer = true
+        toastActionButton.layer?.cornerRadius = 10
+        toastActionButton.layer?.cornerCurve = .continuous
+        toastActionButton.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        toastActionButton.target = self
+        toastActionButton.action = #selector(handleToastActionClicked)
+        toastActionButton.isHidden = true
+        toastView.addSubview(toastActionButton)
 
         layoutShelfContent()
     }
@@ -2235,6 +3586,9 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             topDivider.layer?.backgroundColor = dividerColor
             filterDivider.layer?.backgroundColor = dividerColor
             filterSeparator.layer?.backgroundColor = dividerColor
+            accessibilityBannerDivider.layer?.backgroundColor = dividerColor
+            accessibilityBannerView.layer?.backgroundColor = NSColor.systemOrange
+                .withAlphaComponent(isDark ? 0.16 : 0.11).cgColor
             statusDivider.layer?.backgroundColor = dividerColor
             outerEdgeBorder.layer?.backgroundColor = Theme.shelfOuterBorderColor.cgColor
             outerEdgeHighlight.layer?.backgroundColor = Theme.shelfTopHighlightColor.cgColor
@@ -2279,7 +3633,8 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         let topBarH: CGFloat = 48
         let filterH: CGFloat = 32
         let statusH: CGFloat = 26
-        let stripY = topBarH + 1 + filterH + 1
+        let bannerBlockH: CGFloat = isAccessibilityBannerVisible ? (Self.accessibilityBannerHeight + 1) : 0
+        let stripY = topBarH + 1 + filterH + 1 + bannerBlockH
         let stripH = max(120, h - stripY - statusH)
 
         // Subtle dual-layer specular glass edge facing the desktop interior.
@@ -2302,23 +3657,30 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         emptyTitleLabel.frame = NSRect(x: 0, y: 30, width: 300, height: 20)
         emptySubtitleLabel.frame = NSRect(x: 0, y: 8, width: 300, height: 18)
 
-        let filterY = statusH + stripH
-        filterDivider.frame = NSRect(x: 0, y: filterY, width: w, height: 0.5)
-        filterRowView.frame = NSRect(x: 0, y: filterY + 1, width: w, height: filterH)
+        if isAccessibilityBannerVisible {
+            let bannerH = Self.accessibilityBannerHeight
+            accessibilityBannerDivider.frame = NSRect(x: 0, y: statusH + stripH, width: w, height: 0.5)
+            accessibilityBannerView.frame = NSRect(x: 0, y: statusH + stripH + 1, width: w, height: bannerH)
 
-        var chipX: CGFloat = 18
-        let orderedKeys: [ClipboardItemType?] = [nil, .text, .code, .link, .color, .image, .file, .richText]
-        for key in orderedKeys {
-            guard let chip = typeChipButtons[key] else { continue }
-            let size = chip.intrinsicContentSize
-            chip.frame = NSRect(x: chipX, y: (filterH - 23) * 0.5, width: size.width, height: 23)
-            chipX += size.width + 6
+            accessibilityBannerIcon.frame = NSRect(x: 18, y: (bannerH - 13) * 0.5, width: 13, height: 13)
+            let dismissW: CGFloat = 20
+            accessibilityDismissButton.frame = NSRect(x: w - 18 - dismissW, y: (bannerH - 18) * 0.5, width: dismissW, height: 18)
+            let grantW = min(132, max(78, ceil(accessibilityGrantButton.intrinsicContentSize.width) + 12))
+            accessibilityGrantButton.frame = NSRect(
+                x: accessibilityDismissButton.frame.minX - grantW - 8,
+                y: (bannerH - 20) * 0.5,
+                width: grantW,
+                height: 20
+            )
+            let labelX: CGFloat = 37
+            let labelW = max(60, accessibilityGrantButton.frame.minX - labelX - 10)
+            accessibilityBannerLabel.frame = NSRect(x: labelX, y: (bannerH - 16) * 0.5, width: labelW, height: 16)
         }
 
-        filterSeparator.frame = NSRect(x: chipX + 4, y: 8, width: 0.5, height: filterH - 16)
-        filterPopupsStartX = chipX + 14
-        layoutFilterPopups()
-        layoutFilterTrailingControls()
+        let filterY = statusH + stripH + bannerBlockH
+        filterDivider.frame = NSRect(x: 0, y: filterY, width: w, height: 0.5)
+        filterRowView.frame = NSRect(x: 0, y: filterY + 1, width: w, height: filterH)
+        layoutFilterRow()
 
         let topDivY = filterY + 1 + filterH
         topDivider.frame = NSRect(x: 0, y: topDivY, width: w, height: 0.5)
@@ -2327,7 +3689,20 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         let searchW = min(348, max(216, w * 0.25))
         let searchH: CGFloat = 28
         searchPillContainer.frame = NSRect(x: 18, y: (topBarH - searchH) * 0.5, width: searchW, height: searchH)
-        searchField.frame = searchPillContainer.bounds
+        let syntaxBtnSize: CGFloat = 20
+        let syntaxBtnTrailingPad: CGFloat = 5
+        searchSyntaxHelpButton.frame = NSRect(
+            x: searchW - syntaxBtnSize - syntaxBtnTrailingPad,
+            y: (searchH - syntaxBtnSize) * 0.5,
+            width: syntaxBtnSize,
+            height: syntaxBtnSize
+        )
+        searchField.frame = NSRect(
+            x: 0,
+            y: 0,
+            width: max(80, searchW - syntaxBtnSize - syntaxBtnTrailingPad - 2),
+            height: searchH
+        )
 
         quitButton.frame = NSRect(x: w - 42, y: (topBarH - 28) * 0.5, width: 28, height: 28)
         settingsButton.frame = NSRect(x: w - 74, y: (topBarH - 28) * 0.5, width: 28, height: 28)
@@ -2353,25 +3728,101 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
                 cardWidth: dims.width,
                 cardHeight: dims.height,
                 stripHeight: stripH,
-                preserveCells: true
+                mode: .preserveLayout
             )
         }
         layoutToast()
     }
 
-    /// Positions and sizes the date and source-app filter capsules tightly around their active titles.
+    /// Coordinates the entire filter bar row so type chips scroll smoothly on narrow screens and
+    /// date/app popups stay strictly left of dynamically measured trailing action buttons without overlap.
+    private func layoutFilterRow() {
+        let w = filterRowView.bounds.width > 0 ? filterRowView.bounds.width : visualEffectView.bounds.width
+        let filterH = filterRowView.bounds.height
+        guard w > 0, filterH > 0 else { return }
+
+        // Stage 1: Lay out all type chips inside their horizontal scroll container to obtain exact natural width.
+        var chipX: CGFloat = 0
+        let orderedKeys: [ClipboardItemType?] = [nil, .text, .code, .link, .color, .image, .file, .richText]
+        for key in orderedKeys {
+            guard let chip = typeChipButtons[key] else { continue }
+            let size = chip.intrinsicContentSize
+            chip.frame = NSRect(x: chipX, y: floor((filterH - 23) * 0.5), width: size.width, height: 23)
+            chipX += size.width + 6
+        }
+        let naturalChipsWidth = max(0, chipX - 4)
+
+        // Stage 2: Measure and place visible trailing controls first so left-side controls share the remaining budget safely.
+        let trailingBoundaryX = layoutFilterTrailingControls()
+        let leadingX: CGFloat = 18
+        let sepGapBefore: CGFloat = 8
+        let sepW: CGFloat = 0.5
+        let sepGapAfter: CGFloat = 8
+        let popupGap: CGFloat = 7
+        let chromeW = sepGapBefore + sepW + sepGapAfter + popupGap
+        let availableW = max(140, trailingBoundaryX - leadingX)
+
+        let desiredDateW = datePopup.preferredWidth(minWidth: 64, maxWidth: 138)
+        let desiredAppW = appPopup.preferredWidth(minWidth: 68, maxWidth: 176)
+        let desiredPopupsW = desiredDateW + desiredAppW
+
+        // Give chips full width when room permits; on narrow displays let `typeChipScrollView` absorb overflow first.
+        let minPreferredChipsW = min(naturalChipsWidth, max(140, floor(availableW * 0.45)))
+        let maxChipsWForPopups = max(0, availableW - chromeW - desiredPopupsW)
+        let chipsW: CGFloat
+        if naturalChipsWidth <= maxChipsWForPopups {
+            chipsW = naturalChipsWidth
+        } else {
+            chipsW = min(naturalChipsWidth, max(minPreferredChipsW, maxChipsWForPopups))
+        }
+
+        typeChipScrollView.frame = NSRect(x: leadingX, y: 0, width: chipsW, height: filterH)
+        let containerW = max(naturalChipsWidth, chipsW)
+        typeChipContainerView.frame = NSRect(x: 0, y: 0, width: containerW, height: filterH)
+        let maxChipScrollX = max(0, containerW - typeChipScrollView.contentView.bounds.width)
+        if typeChipScrollView.contentView.bounds.origin.x > maxChipScrollX {
+            typeChipScrollView.cancelSmoothScroll()
+            typeChipScrollView.contentView.scroll(to: NSPoint(x: maxChipScrollX, y: 0))
+            typeChipScrollView.reflectScrolledClipView(typeChipScrollView.contentView)
+        }
+
+        filterSeparator.frame = NSRect(x: leadingX + chipsW + sepGapBefore, y: 8, width: sepW, height: filterH - 16)
+        filterPopupsStartX = leadingX + chipsW + sepGapBefore + sepW + sepGapAfter
+        filterPopupsMaxX = trailingBoundaryX
+        layoutFilterPopups()
+    }
+
+    /// Positions and sizes the date and source-app filter capsules tightly around their active titles
+    /// while constraining their combined width strictly within `filterPopupsStartX ..< filterPopupsMaxX`.
     private func layoutFilterPopups() {
         let filterH = filterRowView.bounds.height
         guard filterH > 0, filterPopupsStartX > 0 else { return }
 
         let pillH: CGFloat = 23
-        let pillY = (filterH - pillH) * 0.5
+        let pillY = floor((filterH - pillH) * 0.5)
+        let popupGap: CGFloat = 7
+        let rowW = filterRowView.bounds.width > 0 ? filterRowView.bounds.width : visualEffectView.bounds.width
+        let maxRightX = filterPopupsMaxX > filterPopupsStartX ? filterPopupsMaxX : (rowW - 18)
+        let totalPopupBudget = max(76, maxRightX - filterPopupsStartX - popupGap)
 
-        let dateW = datePopup.preferredWidth(minWidth: 64, maxWidth: 138)
-        datePopup.frame = NSRect(x: filterPopupsStartX, y: pillY, width: dateW, height: pillH)
+        var dateW = datePopup.preferredWidth(minWidth: 64, maxWidth: 138)
+        var appW = appPopup.preferredWidth(minWidth: 68, maxWidth: 176)
 
-        let appW = appPopup.preferredWidth(minWidth: 68, maxWidth: 176)
-        appPopup.frame = NSRect(x: filterPopupsStartX + dateW + 7, y: pillY, width: appW, height: pillH)
+        if dateW + appW > totalPopupBudget {
+            // Compress the app popup first (long app names ellipsize cleanly), then clamp date popup if still tight.
+            let minDateW = min(64, floor(totalPopupBudget * 0.45))
+            let minAppW = min(68, max(36, totalPopupBudget - minDateW))
+            appW = max(minAppW, min(appW, totalPopupBudget - dateW))
+            if dateW + appW > totalPopupBudget {
+                dateW = max(minDateW, totalPopupBudget - appW)
+            }
+            if dateW + appW > totalPopupBudget {
+                appW = max(36, totalPopupBudget - dateW)
+            }
+        }
+
+        datePopup.frame = NSRect(x: filterPopupsStartX, y: pillY, width: floor(dateW), height: pillH)
+        appPopup.frame = NSRect(x: datePopup.frame.maxX + popupGap, y: pillY, width: floor(appW), height: pillH)
     }
 
     /// Lays out the bottom shortcut bar dynamically so hints never clip unnecessarily when multi-select is inactive.
@@ -2395,9 +3846,38 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
     private func layoutToast() {
         let w = visualEffectView.bounds.width
-        let labelW = min(max(120, toastLabel.intrinsicContentSize.width + 28), max(160, w - 40))
-        toastView.frame = NSRect(x: (w - labelW) * 0.5, y: 34, width: labelW, height: 30)
-        toastLabel.frame = NSRect(x: 0, y: 7, width: labelW, height: 16)
+        let maxW = max(180, w - 40)
+
+        if toastActionButton.isHidden {
+            let toastH: CGFloat = 30
+            toastView.layer?.cornerRadius = toastH * 0.5
+            let labelW = min(max(120, toastLabel.intrinsicContentSize.width + 28), maxW)
+            toastView.frame = NSRect(x: floor((w - labelW) * 0.5), y: 34, width: labelW, height: toastH)
+            toastLabel.alignment = .center
+            toastLabel.frame = NSRect(x: 0, y: 7, width: labelW, height: 16)
+        } else {
+            let toastH: CGFloat = 32
+            toastView.layer?.cornerRadius = toastH * 0.5
+            let leadingPad: CGFloat = 14
+            let gap: CGFloat = 10
+            let trailingPad: CGFloat = 6
+            let buttonH: CGFloat = 22
+            let buttonW = max(72, ceil(toastActionButton.intrinsicContentSize.width) + 18)
+            let naturalLabelW = ceil(toastLabel.intrinsicContentSize.width) + 4
+            let maxLabelW = max(60, maxW - leadingPad - gap - buttonW - trailingPad)
+            let labelW = min(naturalLabelW, maxLabelW)
+            let totalW = leadingPad + labelW + gap + buttonW + trailingPad
+
+            toastView.frame = NSRect(x: floor((w - totalW) * 0.5), y: 34, width: totalW, height: toastH)
+            toastLabel.alignment = .left
+            toastLabel.frame = NSRect(x: leadingPad, y: floor((toastH - 16) * 0.5), width: labelW, height: 16)
+            toastActionButton.frame = NSRect(
+                x: leadingPad + labelW + gap,
+                y: floor((toastH - buttonH) * 0.5),
+                width: buttonW,
+                height: buttonH
+            )
+        }
     }
 
     // MARK: - Pinboard Tabs & Facets
@@ -2444,6 +3924,14 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         pinnedTab.tag = -2
         pinnedTab.target = self
         pinnedTab.action = #selector(handleTabClicked(_:))
+        pinnedTab.toolTip = L10n.text("Pinned items (drop cards here to pin)", zh: "已固定记录（可拖入卡片快速固定）")
+        pinnedTab.dropHighlightColor = .systemOrange
+        pinnedTab.onAcceptItemIDsDrop = { [weak self, weak pinnedTab] ids in
+            guard let self else { return false }
+            let anchor: NSView = (pinnedTab?.visibleRect.isEmpty == false ? pinnedTab : nil) ?? self.tabScrollView
+            return self.handleDropItemsOntoPinnedTab(ids, anchor: anchor)
+        }
+        pinnedTab.isDropGuideActive = isCardDragActive
         tabContainerView.addSubview(pinnedTab)
         tabButtons.append(pinnedTab)
 
@@ -2466,10 +3954,12 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
                 guard let self else { return false }
                 return self.handleDropItems(ids, onto: pinboard)
             }
+            tab.isDropGuideActive = isCardDragActive
             tabContainerView.addSubview(tab)
             tabButtons.append(tab)
         }
 
+        addPinboardButton.isDropGuideActive = isCardDragActive
         tabContainerView.addSubview(addPinboardButton)
         layoutTabButtons()
     }
@@ -2518,7 +4008,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             }
         }
         appPopup.isFilterActive = (activeSourceBundleID != nil)
-        layoutFilterPopups()
+        layoutFilterRow()
     }
 
     private func updateFilterChrome() {
@@ -2533,30 +4023,80 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         datePopup.selectItem(at: dateIndex)
         datePopup.isFilterActive = (activeDateRange != .all)
         appPopup.isFilterActive = (activeSourceBundleID != nil)
-        layoutFilterPopups()
 
         let hasFilters = hasAnyActiveFilter()
         resetFiltersButton.isHidden = !hasFilters
-        jumpToHistoryButton.isHidden = !(scope != .history || hasFilters)
-        layoutFilterTrailingControls()
+        jumpToHistoryButton.isHidden = !(isInContextWindowMode || scope != .history || hasFilters)
+        updateJumpToHistoryButtonTitle()
+        layoutFilterRow()
     }
 
-    private func layoutFilterTrailingControls() {
-        let w = visualEffectView.bounds.width
+    /// Updates the right-side history navigation button label according to whether history context mode is active.
+    private func updateJumpToHistoryButtonTitle() {
+        if isInContextWindowMode {
+            jumpToHistoryButton.title = L10n.text("Back to Latest", zh: "返回最新历史")
+        } else {
+            jumpToHistoryButton.title = L10n.text("Jump to History", zh: "定位到历史")
+        }
+    }
+
+    /// Refreshes `stackButton.toolTip` preserving both live recording state and the drag-and-drop hint.
+    private func updateStackButtonTooltip() {
+        if stackIsRecording {
+            if stackBadgeCount > 0 {
+                stackButton.toolTip = L10n.text(
+                    "Paste Stack — Recording (\(stackBadgeCount) queued · drop cards here)",
+                    zh: "粘贴队列 — 正在录制（已入队 \(stackBadgeCount) 项 · 可拖入卡片）"
+                )
+            } else {
+                stackButton.toolTip = L10n.text(
+                    "Paste Stack — Recording (drop cards here)",
+                    zh: "粘贴队列 — 正在录制（可拖入卡片）"
+                )
+            }
+        } else if stackBadgeCount > 0 {
+            stackButton.toolTip = L10n.text(
+                "Toggle Paste Stack (\(stackBadgeCount) queued · or drop cards here)",
+                zh: "切换粘贴队列（已有 \(stackBadgeCount) 项 · 可拖入卡片）"
+            )
+        } else {
+            stackButton.toolTip = L10n.text(
+                "Toggle Paste Stack (or drop cards here)",
+                zh: "切换粘贴队列（可拖入卡片）"
+            )
+        }
+    }
+
+    /// Dynamically measures and right-aligns visible filter action buttons, returning the safe X boundary
+    /// to the left of the leftmost visible trailing control.
+    @discardableResult
+    private func layoutFilterTrailingControls() -> CGFloat {
+        let w = filterRowView.bounds.width > 0 ? filterRowView.bounds.width : visualEffectView.bounds.width
         let filterH = filterRowView.bounds.height
-        guard filterH > 0 else { return }
+        guard w > 0, filterH > 0 else { return max(0, w - 18) }
+
         var rightX = w - 18
         if !resetFiltersButton.isHidden {
-            let rw: CGFloat = 92
+            let rw = measuredFilterActionButtonWidth(resetFiltersButton)
             rightX -= rw
-            resetFiltersButton.frame = NSRect(x: rightX, y: (filterH - 20) * 0.5, width: rw, height: 20)
+            resetFiltersButton.frame = NSRect(x: rightX, y: floor((filterH - 20) * 0.5), width: rw, height: 20)
             rightX -= 8
         }
         if !jumpToHistoryButton.isHidden {
-            let jw: CGFloat = 112
+            let jw = measuredFilterActionButtonWidth(jumpToHistoryButton)
             rightX -= jw
-            jumpToHistoryButton.frame = NSRect(x: rightX, y: (filterH - 20) * 0.5, width: jw, height: 20)
+            jumpToHistoryButton.frame = NSRect(x: rightX, y: floor((filterH - 20) * 0.5), width: jw, height: 20)
+            rightX -= 8
         }
+        return rightX
+    }
+
+    /// Measures the rendered width of a recessed filter bar action button so localized labels never clip or overlap.
+    private func measuredFilterActionButtonWidth(_ button: NSButton) -> CGFloat {
+        let font = button.font ?? .systemFont(ofSize: 11, weight: .medium)
+        let textW = ceil((button.title as NSString).size(withAttributes: [.font: font]).width)
+        let intrinsicW = ceil(button.intrinsicContentSize.width)
+        return min(156, max(64, max(intrinsicW + 4, textW + 18)))
     }
 
     private func hasAnyActiveFilter() -> Bool {
@@ -2566,12 +4106,13 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             || activeSourceBundleID != nil
     }
 
-    private func buildSearchQuery() -> SearchQuery {
+    private func buildSearchQuery(limit: Int? = nil, offset: Int = 0) -> SearchQuery {
         var base = SearchQuery(
             types: activeTypes,
             sourceBundleID: activeSourceBundleID,
             dateRange: activeDateRange,
-            limit: 500
+            limit: limit ?? Self.initialPageSize,
+            offset: offset
         )
         switch scope {
         case .history:
@@ -2586,18 +4127,30 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
     private func updateCountBadge() {
         let count = items.count
+        let suffix = (!isInContextWindowMode && hasMorePages) ? "+" : ""
         if count >= 1_000 {
-            countLabel.stringValue = String(format: "%.1fk", Double(count) / 1_000.0)
+            countLabel.stringValue = String(format: "%.1fk%@", Double(count) / 1_000.0, suffix)
         } else {
-            countLabel.stringValue = "\(count)"
+            countLabel.stringValue = "\(count)\(suffix)"
         }
-        let badgeW = max(32, countLabel.intrinsicContentSize.width + 16)
+        let badgeW = max(32, ceil(countLabel.intrinsicContentSize.width) + 16)
         var f = countBadgeView.frame
         let rightEdge = f.maxX
         f.size.width = badgeW
         f.origin.x = rightEdge - badgeW
         countBadgeView.frame = f
         countLabel.frame = NSRect(x: 0, y: 3, width: badgeW, height: 15)
+
+        // Keep top tab scroll area flush to the left of the resized count badge so wide `500+` labels never collide.
+        if tabScrollView.frame.width > 0 {
+            var tabFrame = tabScrollView.frame
+            let targetWidth = max(80, countBadgeView.frame.minX - 12 - tabFrame.minX)
+            if abs(tabFrame.width - targetWidth) > 0.5 {
+                tabFrame.size.width = targetWidth
+                tabScrollView.frame = tabFrame
+                layoutTabButtons()
+            }
+        }
     }
 
     private func updateEmptyState() {
@@ -2639,15 +4192,53 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
     // MARK: - Card Binding & Selection
 
-    private func configureCard(_ card: CardView, at index: Int, shortcutIndex: Int?) {
-        guard items.indices.contains(index) else { return }
-        let item = items[index]
+    /// Builds the visual render snapshot for an item to detect whether an already-mounted card can be reused in place.
+    private func cardRenderSnapshot(for item: ClipboardItem) -> CardRenderSnapshot {
         let activePinID: Int64?
         if case .pinboard(let pinID) = scope {
             activePinID = pinID
         } else {
             activePinID = nil
         }
+
+        let matched: [PinboardVisualKey] = item.pinboardIDs.compactMap { pid in
+            guard let pb = pinboards.first(where: { $0.id == pid }) else { return nil }
+            return PinboardVisualKey(id: pb.id, name: pb.name, color: pb.color)
+        }
+
+        return CardRenderSnapshot(
+            item: item,
+            matchedPinboards: matched,
+            activePinboardID: activePinID,
+            renderEpoch: cardRenderEpoch
+        )
+    }
+
+    /// Reuses an already-mounted `CardView` in place when its item content and visual metadata have not changed,
+    /// updating only selection/shortcut state and index-bound closures to prevent thumbnail and syntax flicker.
+    private func reuseOrConfigureCard(_ card: CardView, at index: Int, shortcutIndex: Int?) {
+        guard items.indices.contains(index) else { return }
+        let item = items[index]
+        let snapshot = cardRenderSnapshot(for: item)
+        let key = ObjectIdentifier(card)
+
+        if card.itemID == item.id, renderedCardSnapshots[key] == snapshot {
+            card.updateSelectionState(
+                isSelected: index == activeIndex,
+                isMultiSelected: selectedIDs.contains(item.id) && selectedIDs.count > 1,
+                shortcutIndex: shortcutIndex
+            )
+            bindCardCallbacks(card, item: item, index: index)
+            return
+        }
+
+        configureCard(card, at: index, shortcutIndex: shortcutIndex)
+    }
+
+    private func configureCard(_ card: CardView, at index: Int, shortcutIndex: Int?) {
+        guard items.indices.contains(index) else { return }
+        let item = items[index]
+        let snapshot = cardRenderSnapshot(for: item)
 
         card.configure(
             item: item,
@@ -2657,9 +4248,14 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             pinboards: pinboards,
             thumbCache: thumbCache,
             store: store,
-            activePinboardID: activePinID
+            activePinboardID: snapshot.activePinboardID
         )
+        renderedCardSnapshots[ObjectIdentifier(card)] = snapshot
+        bindCardCallbacks(card, item: item, index: index)
+    }
 
+    /// Attaches click, context menu, and drag closures bound to the card's current item and strip index.
+    private func bindCardCallbacks(_ card: CardView, item: ClipboardItem, index: Int) {
         card.onSingleClick = { [weak self] event in
             self?.handleCardClick(itemID: item.id, index: index, event: event)
         }
@@ -2675,6 +4271,23 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         card.onDragPayload = { [weak self] in
             self?.makeDragPayload(forPrimaryItem: item) ?? ([], [])
         }
+        card.onDragSessionBegan = { [weak self] in
+            self?.setDropTargetsHighlighted(true)
+        }
+        card.onDragSessionEnded = { [weak self] in
+            self?.setDropTargetsHighlighted(false)
+        }
+    }
+
+    /// Toggles restrained dashed guide borders across all drop-capable top-bar targets during card drags.
+    private func setDropTargetsHighlighted(_ active: Bool) {
+        guard isCardDragActive != active else { return }
+        isCardDragActive = active
+        for button in tabButtons where button.onAcceptItemIDsDrop != nil {
+            button.isDropGuideActive = active
+        }
+        addPinboardButton.isDropGuideActive = active
+        stackButton.isDropGuideActive = active
     }
 
     private func handleCardClick(itemID: Int64, index: Int, event: NSEvent) {
@@ -2745,6 +4358,21 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         updateSelectionSummary()
         stripView.scrollItemIntoView(at: clamped, animated: false)
         stripView.refreshVisibleSelectionStates(in: stripScrollView.contentView.bounds)
+        if !isInContextWindowMode, hasMorePages, items.count - 1 - clamped <= 2 {
+            loadNextPage()
+        }
+    }
+
+    /// Centers the target card inside the horizontal strip viewport (used when locating an item in history context).
+    private func scrollItemCenteredIntoView(at index: Int) {
+        guard items.indices.contains(index) else { return }
+        stripScrollView.cancelSmoothScroll()
+        let targetFrame = stripView.frameForItem(at: index)
+        let clipW = stripScrollView.contentView.bounds.width
+        let maxOffsetX = max(0, stripView.bounds.width - clipW)
+        let centeredX = min(max(targetFrame.midX - clipW * 0.5, 0), maxOffsetX)
+        stripScrollView.contentView.scroll(to: NSPoint(x: centeredX, y: 0))
+        stripScrollView.reflectScrolledClipView(stripScrollView.contentView)
     }
 
     private func orderedSelectedItems() -> [ClipboardItem] {
@@ -2769,6 +4397,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         let playSound = settings.soundEffectsEnabled
         // Order out synchronously before reactivating targetApp so ClipJet never eats the synthetic Cmd+V.
         hide(immediate: true)
+        resetTransientFiltersAfterPaste()
 
         if targets.count == 1, let item = targets.first {
             guard let payload = store.materialize(itemID: item.id) else { return }
@@ -2800,12 +4429,33 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
     }
 
+    /// Clears transient search text and filter chips after pasting so subsequent openings start clean,
+    /// while preserving the active tab or context window for quick follow-up pastes within 60 seconds.
+    private func resetTransientFiltersAfterPaste() {
+        cancelPendingSearchDebounce()
+        let hadFilters = !searchField.stringValue.isEmpty
+            || !activeTypes.isEmpty
+            || activeDateRange != .all
+            || activeSourceBundleID != nil
+        searchField.stringValue = ""
+        activeTypes.removeAll()
+        activeDateRange = .all
+        activeSourceBundleID = nil
+        if hadFilters {
+            updateFilterChrome()
+        }
+    }
+
     private func reportPasteOutcome(_ outcome: PasteOutcome, plainText: Bool) {
         switch outcome {
         case .pastedDirectly:
             break
         case .copiedOnlyNoAccessibility:
-            onToast?(L10n.text("Copied (enable Accessibility for direct paste)", zh: "已复制（开启辅助功能权限后可直接粘贴）"))
+            if let onAccessibilityRequired {
+                onAccessibilityRequired()
+            } else {
+                onToast?(L10n.text("Copied (enable Accessibility for direct paste)", zh: "已复制（开启辅助功能权限后可直接粘贴）"))
+            }
         case .copiedOnlyDisabled:
             onToast?(plainText ? L10n.text("Copied as plain text", zh: "已复制为纯文本") : L10n.text("Copied", zh: "已复制"))
         case .emptyPayload:
@@ -2863,12 +4513,24 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         }
     }
 
+    /// Handles dropping card(s) onto the `Pinned` tab: adds to the first existing pinboard,
+    /// or opens the New Pinboard popover to create one and auto-assign the dropped items.
+    private func handleDropItemsOntoPinnedTab(_ ids: [Int64], anchor: NSView) -> Bool {
+        guard !ids.isEmpty else { return false }
+        if let firstPinboard = store.pinboards().first ?? pinboards.first {
+            return handleDropItems(ids, onto: firstPinboard)
+        }
+        presentPinboardPopover(for: nil, relativeTo: anchor, assignItemIDsAfterCreate: ids)
+        return true
+    }
+
     private func handleDropItemsToStack(_ ids: [Int64]) -> Bool {
         guard !ids.isEmpty else { return false }
         do {
             for id in ids {
                 _ = try store.pushToStack(itemID: id)
             }
+            updateStackBadge(count: store.stackEntries().count, isRecording: store.settings().stackCaptureEnabled)
             let message = ids.count == 1
                 ? L10n.text("Added to Paste Stack", zh: "已加入粘贴队列")
                 : L10n.text("Added \(ids.count) items to Paste Stack", zh: "已将 \(ids.count) 项加入粘贴队列")
@@ -2946,22 +4608,71 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         return (writers: writers, itemIDs: targets.map(\.id))
     }
 
+    /// Soft-deletes the currently selected card(s) from the shelf and starts (or extends) a 5-second undo window.
+    /// Repeated deletions within 5 seconds merge into the same pending batch and refresh the 5-second commit timer
+    /// so accidental rapid deletes can all be undone together without premature disk writes.
     private func deleteSelectedItems() {
         let targets = orderedSelectedItems()
         guard !targets.isEmpty else { return }
-        let ids = targets.map(\.id)
         let deletedIndex = activeIndex
 
-        do {
-            try store.deleteItems(ids: ids)
-            reloadDataInternal(preserveSelection: false, resetScrollToLeading: false)
-            if !items.isEmpty {
-                moveSelection(to: min(deletedIndex, items.count - 1), extending: false)
+        for item in targets {
+            if pendingDeletionIDs.insert(item.id).inserted {
+                pendingDeletionOrderedIDs.append(item.id)
             }
-            showToast(ids.count == 1 ? L10n.text("Deleted", zh: "已删除") : L10n.text("Deleted \(ids.count) items", zh: "已删除 \(ids.count) 项"))
-        } catch {
-            showToast(L10n.text("Delete failed: \(error.localizedDescription)", zh: "删除失败：\(error.localizedDescription)"))
+            pendingDeletedItems[item.id] = item
         }
+
+        // Schedule or refresh the independent 5-second commit timer (continues ticking even if the shelf is hidden).
+        pendingDeletionCommitWorkItem?.cancel()
+        let commitWork = DispatchWorkItem { [weak self] in
+            self?.flushPendingDeletions()
+        }
+        pendingDeletionCommitWorkItem = commitWork
+        pendingDeletionDeadline = Date().addingTimeInterval(Self.undoDeletionWindow)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.undoDeletionWindow, execute: commitWork)
+
+        reloadDataInternal(
+            preserveSelection: false,
+            resetScrollToLeading: false,
+            preferredActiveIndex: deletedIndex
+        )
+        showUndoDeletionToast(remainingDuration: Self.undoDeletionWindow)
+    }
+
+    /// Cancels the active 5-second soft-delete window and restores all pending items back into the shelf.
+    private func undoPendingDeletions() {
+        guard !pendingDeletionOrderedIDs.isEmpty else { return }
+        let restoredIDs = pendingDeletionOrderedIDs
+        let restoredSet = Set(restoredIDs)
+
+        pendingDeletionCommitWorkItem?.cancel()
+        pendingDeletionCommitWorkItem = nil
+        pendingDeletionDeadline = nil
+        pendingDeletionIDs.removeAll()
+        pendingDeletionOrderedIDs.removeAll()
+        pendingDeletedItems.removeAll()
+        dismissToastImmediately()
+
+        reloadDataInternal(preserveSelection: false, resetScrollToLeading: false)
+
+        // Highlight and scroll to the restored items when present in the active scope/filter.
+        let matchingIndices = items.enumerated().compactMap { idx, item in
+            restoredSet.contains(item.id) ? idx : nil
+        }
+        if let firstRestoredIndex = matchingIndices.first {
+            activeIndex = firstRestoredIndex
+            selectionAnchorIndex = firstRestoredIndex
+            selectedIDs = Set(matchingIndices.map { items[$0].id })
+            updateSelectionSummary()
+            stripView.scrollItemIntoView(at: firstRestoredIndex, animated: false)
+            stripView.refreshVisibleSelectionStates(in: stripScrollView.contentView.bounds)
+        }
+
+        let message = restoredIDs.count == 1
+            ? L10n.text("Deletion undone", zh: "已撤销删除")
+            : L10n.text("Restored \(restoredIDs.count) items", zh: "已恢复 \(restoredIDs.count) 项")
+        showToast(message)
     }
 
     private func addSelectedToStack() {
@@ -2971,6 +4682,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             for item in targets {
                 _ = try store.pushToStack(itemID: item.id)
             }
+            updateStackBadge(count: store.stackEntries().count, isRecording: store.settings().stackCaptureEnabled)
             showToast(targets.count == 1 ? L10n.text("Added to Paste Stack", zh: "已加入粘贴队列") : L10n.text("Added \(targets.count) items to Paste Stack", zh: "已将 \(targets.count) 项加入粘贴队列"))
         } catch {
             showToast(L10n.text("Stack update failed: \(error.localizedDescription)", zh: "队列更新失败：\(error.localizedDescription)"))
@@ -2988,23 +4700,83 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         guard !scopes.isEmpty else { return }
         let currentIdx = scopes.firstIndex(of: scope) ?? 0
         let nextIdx = (currentIdx + delta + scopes.count) % scopes.count
+        cancelPendingSearchDebounce()
+        clearContextWindowMode()
         scope = scopes[nextIdx]
         reloadData(preserveSelection: false)
     }
 
+    /// Locates `item` inside full History: highlights directly when within the latest 500 items,
+    /// or loads a surrounding ±50 context window via `store.contextWindow(around:radius:)` for older items.
     private func jumpToHistory(for item: ClipboardItem?) {
         let targetID = item?.id ?? orderedSelectedItems().first?.id
+        cancelPendingSearchDebounce()
+        clearContextWindowMode()
         scope = .history
         activeTypes.removeAll()
         activeDateRange = .all
         activeSourceBundleID = nil
         searchField.stringValue = ""
-        reloadData(preserveSelection: false)
+        reloadDataInternal(preserveSelection: false, resetScrollToLeading: true)
 
-        if let targetID, let idx = items.firstIndex(where: { $0.id == targetID }) {
+        guard let targetID else { return }
+        if let idx = items.firstIndex(where: { $0.id == targetID }) {
             moveSelection(to: idx, extending: false)
             showToast(L10n.text("Located in History", zh: "已在历史中定位"))
+            return
         }
+
+        // Fallback to a ±50 neighbor window around older items beyond the initial 500-card page.
+        guard let context = store.contextWindow(around: targetID, radius: 50) else { return }
+        var filtered = context.items
+        if !pendingDeletionIDs.isEmpty {
+            filtered.removeAll { pendingDeletionIDs.contains($0.id) }
+        }
+        guard !filtered.isEmpty else { return }
+
+        let targetIdx = filtered.firstIndex(where: { $0.id == targetID })
+            ?? min(max(context.selectedIndex, 0), filtered.count - 1)
+        contextWindowAnchorID = targetID
+        items = filtered
+        hasMorePages = false
+        nextPageOffset = filtered.count
+        activeIndex = targetIdx
+        selectionAnchorIndex = targetIdx
+        selectedIDs = [filtered[targetIdx].id]
+
+        updateFilterChrome()
+        updateCountBadge()
+        updateEmptyState()
+        updateSelectionSummary()
+
+        let wasUpdating = isUpdatingLayout
+        isUpdatingLayout = true
+        let dims = Theme.cardDimensions(for: settings.cardSize)
+        stripView.updateLayout(
+            itemCount: items.count,
+            cardWidth: dims.width,
+            cardHeight: dims.height,
+            stripHeight: max(120, stripScrollView.bounds.height),
+            mode: .reconcileItems
+        )
+        scrollItemCenteredIntoView(at: targetIdx)
+        stripView.reloadVisibleCards(in: stripScrollView.contentView.bounds, forceReconfigure: false)
+        stripView.refreshVisibleSelectionStates(in: stripScrollView.contentView.bounds)
+        isUpdatingLayout = wasUpdating
+
+        showToast(L10n.text("Located in history context", zh: "已在历史上下文中定位"))
+    }
+
+    /// Exits history context-window mode and restores the default newest-first History stream.
+    private func exitContextWindowToLatestHistory() {
+        cancelPendingSearchDebounce()
+        clearContextWindowMode()
+        scope = .history
+        activeTypes.removeAll()
+        activeDateRange = .all
+        activeSourceBundleID = nil
+        searchField.stringValue = ""
+        reloadDataInternal(preserveSelection: false, resetScrollToLeading: true)
     }
 
     // MARK: - Menus & Popovers
@@ -3159,8 +4931,8 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         let popover = NSPopover()
         let vc = PinboardEditorViewController(
             pinboard: pinboard,
-            onSave: { [weak self, weak popover] name, color in
-                guard let self else { return }
+            onSave: { [weak self] name, color -> Result<Void, Error> in
+                guard let self else { return .success(()) }
                 do {
                     if let existing = pinboard {
                         _ = try self.store.renamePinboard(id: existing.id, name: name, color: color)
@@ -3179,25 +4951,14 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
                             : L10n.text("Created \"\(name)\" & pinned \(idsToAssign.count)", zh: "已创建「\(name)」并加入 \(idsToAssign.count) 项")
                         self.showToast(message)
                     }
+                    return .success(())
                 } catch {
-                    self.showToast(L10n.text("Pinboard error: \(error.localizedDescription)", zh: "分类操作失败：\(error.localizedDescription)"))
+                    return .failure(error)
                 }
-                popover?.close()
             },
             onDelete: pinboard.map { existing in
-                { [weak self, weak popover] in
-                    guard let self else { return }
-                    do {
-                        try self.store.deletePinboard(id: existing.id)
-                        if self.scope == .pinboard(existing.id) {
-                            self.scope = .history
-                        }
-                        self.reloadData(preserveSelection: false)
-                        self.showToast(L10n.text("Deleted \"\(existing.name)\"", zh: "已删除「\(existing.name)」"))
-                    } catch {
-                        self.showToast(L10n.text("Delete failed: \(error.localizedDescription)", zh: "删除失败：\(error.localizedDescription)"))
-                    }
-                    popover?.close()
+                { [weak self] in
+                    self?.requestDeletePinboard(id: existing.id)
                 }
             },
             onClose: { [weak popover] in
@@ -3205,10 +4966,14 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             }
         )
         popover.contentViewController = vc
+        // Account for flipped coordinate systems (e.g. CardView) so the popover always opens toward desktop interior.
+        let preferredEdge: NSRectEdge = anchor.isFlipped
+            ? (settings.shelfEdge == .bottom ? .minY : .maxY)
+            : (settings.shelfEdge == .bottom ? .maxY : .minY)
         presentPopover(
             popover,
             relativeTo: anchor,
-            preferredEdge: settings.shelfEdge == .bottom ? .maxY : .minY,
+            preferredEdge: preferredEdge,
             onAppearFocus: { [weak vc] in
                 vc?.focusNameField()
             }
@@ -3222,16 +4987,17 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         let vc = TextEditorViewController(
             title: item.displayTitle,
             initialText: fullText,
-            onSave: { [weak self, weak popover] updated in
-                guard let self else { return }
+            isRichText: item.type == .richText,
+            onSave: { [weak self] updated -> Result<Void, Error> in
+                guard let self else { return .success(()) }
                 do {
                     _ = try self.store.updateText(itemID: item.id, newText: updated)
                     self.reloadData(preserveSelection: true)
                     self.showToast(L10n.text("Saved changes", zh: "已保存修改"))
+                    return .success(())
                 } catch {
-                    self.showToast(L10n.text("Save failed: \(error.localizedDescription)", zh: "保存失败：\(error.localizedDescription)"))
+                    return .failure(error)
                 }
-                popover?.close()
             },
             onClose: { [weak popover] in
                 popover?.close()
@@ -3253,16 +5019,16 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         let popover = NSPopover()
         let vc = RenameItemViewController(
             initialTitle: item.title ?? "",
-            onSave: { [weak self, weak popover] newTitle in
-                guard let self else { return }
+            onSave: { [weak self] newTitle -> Result<Void, Error> in
+                guard let self else { return .success(()) }
                 do {
                     _ = try self.store.renameItem(itemID: item.id, title: newTitle)
                     self.reloadData(preserveSelection: true)
                     self.showToast(newTitle == nil ? L10n.text("Title reset", zh: "已恢复默认标题") : L10n.text("Renamed", zh: "已重命名"))
+                    return .success(())
                 } catch {
-                    self.showToast(L10n.text("Rename failed: \(error.localizedDescription)", zh: "重命名失败：\(error.localizedDescription)"))
+                    return .failure(error)
                 }
-                popover?.close()
             },
             onClose: { [weak popover] in
                 popover?.close()
@@ -3282,11 +5048,66 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     private func showPinboardMenuOnSelectedCard() {
         let targets = orderedSelectedItems()
         guard let primary = targets.first, let anchor = anchorViewForItem(id: primary.id) else { return }
+        if pinboards.isEmpty {
+            // Skip the single-entry "New Pinboard…" menu on first use and open the creator directly.
+            presentPinboardPopover(for: nil, relativeTo: anchor, assignItemIDsAfterCreate: targets.map(\.id))
+            return
+        }
         let menu = makeAddToPinboardSubmenu(for: targets)
         let menuPoint = anchor is CardView
             ? NSPoint(x: 16, y: Theme.cardHeaderHeight + 4)
             : NSPoint(x: anchor.bounds.midX, y: anchor.bounds.midY)
         menu.popUp(positioning: nil, at: menuPoint, in: anchor)
+    }
+
+    @objc private func handleSearchSyntaxHelpClicked(_ sender: NSButton) {
+        if let current = activePopover,
+           current.isShown,
+           current.contentViewController is SearchSyntaxPopoverViewController {
+            current.close()
+            return
+        }
+
+        // Gather up to 2 single-word source app names (whitespace-free so `SearchQueryParser` parses them cleanly).
+        let singleWordApps = appFacets
+            .map(\.appName)
+            .filter { !$0.isEmpty && $0.rangeOfCharacter(from: .whitespacesAndNewlines) == nil }
+            .prefix(4)
+        let suggestions = Array(singleWordApps)
+
+        let popover = NSPopover()
+        let vc = SearchSyntaxPopoverViewController(
+            appSuggestions: suggestions,
+            onSelectToken: { [weak self] token in
+                self?.appendSearchSyntaxToken(token)
+            },
+            onClose: { [weak popover] in
+                popover?.close()
+            }
+        )
+        popover.contentViewController = vc
+        presentPopover(
+            popover,
+            relativeTo: sender,
+            preferredEdge: settings.shelfEdge == .bottom ? .maxY : .minY,
+            onAppearFocus: { [weak vc] in
+                guard let vc, let popoverWindow = vc.view.window else { return }
+                popoverWindow.makeKey()
+                popoverWindow.makeFirstResponder(vc.view)
+            }
+        )
+    }
+
+    /// Appends a clickable filter token from the syntax cheat sheet to `searchField` and refreshes live results.
+    private func appendSearchSyntaxToken(_ token: String) {
+        cancelPendingSearchDebounce()
+        clearContextWindowMode()
+        let trimmed = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingTokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if !existingTokens.contains(where: { $0.caseInsensitiveCompare(token) == .orderedSame }) {
+            searchField.stringValue = trimmed.isEmpty ? token : "\(trimmed) \(token)"
+        }
+        reloadData(preserveSelection: false)
     }
 
     private func anchorViewForItem(id: Int64) -> NSView? {
@@ -3300,6 +5121,8 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     // MARK: - Control Actions
 
     @objc private func handleTabClicked(_ sender: PillButton) {
+        cancelPendingSearchDebounce()
+        clearContextWindowMode()
         switch sender.tag {
         case -1: scope = .history
         case -2: scope = .pinned
@@ -3323,6 +5146,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         onRequestOpenSettings?()
     }
 
+    /// Presents a confirmation dialog shared by both the toolbar Quit button and `⌘Q` inside the shelf.
     @objc private func handleQuitApp() {
         let alert = NSAlert()
         alert.alertStyle = .informational
@@ -3332,16 +5156,26 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             zh: "退出后将停止监听剪贴板，重新打开 ClipJet 即可恢复。"
         )
         alert.addButton(withTitle: L10n.text("Quit", zh: "退出"))
-        alert.addButton(withTitle: L10n.text("Cancel", zh: "取消"))
+        let cancelButton = alert.addButton(withTitle: L10n.text("Cancel", zh: "取消"))
+        cancelButton.keyEquivalent = "\u{1b}"
+
+        // Keep confirmation alert strictly above the elevated shelf panel.
+        alert.window.level = NSWindow.Level(rawValue: Theme.toastWindowLevel.rawValue + 1)
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn {
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            flushPendingDeletions()
             NSApp.terminate(nil)
+        } else if isPanelShown && panel.isVisible {
+            panel.makeKey()
         }
     }
 
     @objc private func handleTypeChipClicked(_ sender: PillButton) {
         let orderedKeys: [ClipboardItemType?] = [nil, .text, .code, .link, .color, .image, .file, .richText]
         guard orderedKeys.indices.contains(sender.tag) else { return }
+        cancelPendingSearchDebounce()
+        clearContextWindowMode()
         if let type = orderedKeys[sender.tag] {
             if activeTypes.contains(type) {
                 activeTypes.remove(type)
@@ -3351,10 +5185,13 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         } else {
             activeTypes.removeAll()
         }
+        typeChipScrollView.contentView.scrollToVisible(sender.frame.insetBy(dx: -8, dy: 0))
         reloadData(preserveSelection: false)
     }
 
     @objc private func handleDateRangeChanged() {
+        cancelPendingSearchDebounce()
+        clearContextWindowMode()
         let idx = datePopup.indexOfSelectedItem
         if DateRangeFilter.allCases.indices.contains(idx) {
             activeDateRange = DateRangeFilter.allCases[idx]
@@ -3365,20 +5202,65 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     }
 
     @objc private func handleAppFilterChanged() {
+        cancelPendingSearchDebounce()
+        clearContextWindowMode()
         activeSourceBundleID = appPopup.selectedItem?.representedObject as? String
         reloadData(preserveSelection: false)
     }
 
     @objc private func handleJumpToHistory() {
-        jumpToHistory(for: nil)
+        if isInContextWindowMode {
+            exitContextWindowToLatestHistory()
+        } else {
+            jumpToHistory(for: nil)
+        }
     }
 
     @objc private func handleResetFilters() {
+        cancelPendingSearchDebounce()
+        clearContextWindowMode()
         searchField.stringValue = ""
         activeTypes.removeAll()
         activeDateRange = .all
         activeSourceBundleID = nil
         reloadData(preserveSelection: false)
+    }
+
+    @objc private func handleGrantAccessibilityClicked() {
+        _ = PasteService.isAccessibilityTrusted(prompt: true)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func handleDismissAccessibilityBanner() {
+        accessibilityBannerDismissed = true
+        guard refreshAccessibilityBannerState(), isVisible,
+              let screen = panel.screen ?? resolvedTargetScreen() else { return }
+        let targetFrame = visiblePanelFrame(on: screen)
+        if panel.frame != targetFrame {
+            panel.setFrame(targetFrame, display: true)
+        }
+        layoutShelfContent(updateStrip: false)
+    }
+
+    /// Re-evaluates Accessibility trust and toggles the inline direct-paste guidance banner.
+    /// - Returns: `true` if banner visibility changed and panel height should be updated.
+    @discardableResult
+    private func refreshAccessibilityBannerState() -> Bool {
+        let trusted = PasteService.isAccessibilityTrusted(prompt: false)
+        // Re-surface the banner if trust was previously granted and later invalidated (e.g. after rebuild).
+        if lastKnownAccessibilityTrusted == true && !trusted {
+            accessibilityBannerDismissed = false
+        }
+        lastKnownAccessibilityTrusted = trusted
+
+        let shouldShow = settings.directPasteEnabled && !trusted && !accessibilityBannerDismissed
+        let changed = (shouldShow != isAccessibilityBannerVisible)
+        isAccessibilityBannerVisible = shouldShow
+        accessibilityBannerView.isHidden = !shouldShow
+        accessibilityBannerDivider.isHidden = !shouldShow
+        return changed
     }
 
     // Context menu actions
@@ -3450,14 +5332,53 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
     @objc private func ctxDeletePinboard(_ sender: NSMenuItem) {
         guard let num = sender.representedObject as? NSNumber else { return }
-        let id = num.int64Value
+        requestDeletePinboard(id: num.int64Value)
+    }
+
+    /// Deletes an empty pinboard immediately, or requests destructive confirmation before deleting a non-empty pinboard.
+    /// - Parameter id: Target pinboard identifier.
+    private func requestDeletePinboard(id: Int64) {
+        let targetPinboard = store.pinboards().first(where: { $0.id == id })
+            ?? pinboards.first(where: { $0.id == id })
+        guard let targetPinboard else { return }
+
+        if targetPinboard.itemCount > 0 {
+            let count = targetPinboard.itemCount
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.text(
+                "Delete Pinboard \"\(targetPinboard.name)\"?",
+                zh: "确认删除分类「\(targetPinboard.name)」？"
+            )
+            alert.informativeText = L10n.text(
+                "This pinboard contains \(count) \(count == 1 ? "item" : "items"). Deleting it will not delete the items themselves, but once unpinned they will be cleaned up automatically according to your history retention policy.",
+                zh: "该分类下包含 \(count) 个条目。删除分类不会删除条目本身，但解除固定后将按历史保留策略自动清理。"
+            )
+
+            let deleteButton = alert.addButton(withTitle: L10n.text("Delete Pinboard", zh: "删除分类"))
+            deleteButton.hasDestructiveAction = true
+            // Clear the default Return key equivalent so pressing Enter cannot trigger destructive deletion accidentally.
+            deleteButton.keyEquivalent = ""
+
+            let cancelButton = alert.addButton(withTitle: L10n.text("Cancel", zh: "取消"))
+            cancelButton.keyEquivalent = "\u{1b}"
+
+            alert.window.level = NSWindow.Level(rawValue: Theme.toastWindowLevel.rawValue + 1)
+            NSApp.activate(ignoringOtherApps: true)
+            let response = alert.runModal()
+            if isPanelShown && panel.isVisible {
+                panel.makeKey()
+            }
+            guard response == .alertFirstButtonReturn else { return }
+        }
+
         do {
-            try store.deletePinboard(id: id)
-            if scope == .pinboard(id) {
+            try store.deletePinboard(id: targetPinboard.id)
+            if scope == .pinboard(targetPinboard.id) {
                 scope = .history
             }
             reloadData(preserveSelection: false)
-            showToast(L10n.text("Pinboard deleted", zh: "分类已删除"))
+            showToast(L10n.text("Deleted \"\(targetPinboard.name)\"", zh: "已删除「\(targetPinboard.name)」"))
         } catch {
             showToast(L10n.text("Delete failed: \(error.localizedDescription)", zh: "删除失败：\(error.localizedDescription)"))
         }
@@ -3502,7 +5423,24 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
     public func controlTextDidChange(_ obj: Notification) {
         guard obj.object as? NSSearchField === searchField else { return }
-        reloadData(preserveSelection: false)
+        cancelPendingSearchDebounce()
+        if isInContextWindowMode {
+            clearContextWindowMode()
+        }
+
+        // Refresh synchronously when the search query is cleared for instantaneous return to full results.
+        if searchField.stringValue.isEmpty {
+            reloadData(preserveSelection: false)
+            return
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.searchDebounceWorkItem = nil
+            self.reloadData(preserveSelection: false)
+        }
+        searchDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.searchDebounceDelay, execute: work)
     }
 
     // MARK: - NSWindowDelegate & NSPopoverDelegate
@@ -3653,9 +5591,62 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         return false
     }
 
+    /// True when the search field's active field editor holds uncommitted IME composition text (e.g. Chinese Pinyin).
+    private var isSearchFieldComposingIME: Bool {
+        guard isSearchFieldFocused else { return false }
+        if let textView = searchField.currentEditor() as? NSTextView {
+            return textView.hasMarkedText()
+        }
+        if let inputClient = panel.firstResponder as? NSTextInputClient {
+            return inputClient.hasMarkedText()
+        }
+        return false
+    }
+
+    /// Determines whether an unmodified/Shift key event on the card strip should focus `searchField`
+    /// and pass through to AppKit's text/IME input pipeline instead of being treated as a navigation or function key.
+    /// - Parameters:
+    ///   - keyCode: Virtual key code from `NSEvent`.
+    ///   - modifiers: Filtered modifier flags (`.command`, `.shift`, `.option`, `.control`).
+    ///   - rawModifiers: Full `NSEvent.ModifierFlags` used to exclude `.function` keys (arrows, F1–F20, Home/End).
+    ///   - characters: `event.characters` string, if present.
+    ///   - charactersIgnoringModifiers: Optional fallback for dead-key sequences.
+    /// - Returns: `true` when the keystroke represents printable text/IME input.
+    public static func shouldTriggerTypeToSearch(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags,
+        rawModifiers: NSEvent.ModifierFlags,
+        characters: String?,
+        charactersIgnoringModifiers: String? = nil
+    ) -> Bool {
+        guard modifiers.isEmpty || modifiers == .shift else { return false }
+        if rawModifiers.contains(.function) { return false }
+
+        // Exclude structural, editing, and navigation key codes even if a keyboard layout omits `.function`.
+        let excludedKeyCodes: Set<UInt16> = [36, 48, 49, 51, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126]
+        if excludedKeyCodes.contains(keyCode) { return false }
+
+        let candidate = (characters?.isEmpty == false ? characters : charactersIgnoringModifiers) ?? ""
+        guard !candidate.isEmpty else { return false }
+
+        return candidate.unicodeScalars.allSatisfy { scalar in
+            if CharacterSet.controlCharacters.contains(scalar) {
+                return false
+            }
+            // Reject macOS NSEvent function-key scalars in the Unicode Private Use Area (0xF700...0xF8FF).
+            if scalar.value >= 0xF700 && scalar.value <= 0xF8FF {
+                return false
+            }
+            return true
+        }
+    }
+
     private func handleKeyEvent(_ event: NSEvent) -> NSEvent? {
-        // Never steal key events (typing, Backspace, Return, Esc, arrows) while any inline popover is open.
+        // Never steal typing/IME events while an inline popover is open; forward Edit shortcuts when app is inactive.
         if activePopover?.isShown == true {
+            if StandardMainMenu.forwardKeyEquivalentIfInactive(event) {
+                return nil
+            }
             return event
         }
         // Only intercept events targeting the shelf panel itself so auxiliary windows handle typing normally.
@@ -3665,15 +5656,35 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         let keyCode = event.keyCode
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
+        // While an IME composition (e.g., Chinese/Japanese Pinyin) has marked text, pass Return, Esc, Space,
+        // Tab, arrows, digits, and Backspace straight to NSTextInputContext without hijacking them.
+        if isSearchFieldComposingIME && !mods.contains(.command) && !mods.contains(.control) {
+            return event
+        }
+
         // Pass Backspace, Forward Delete, Option+Delete, and Cmd+Delete directly to active text editors — never delete cards.
         if (keyCode == 51 || keyCode == 117) && isAnyTextEditingActive {
             return event
         }
 
-        // Esc: clear search -> collapse multi-select -> close shelf.
+        // Esc ladder: clear non-empty search -> clear filter chips / exit context window -> collapse multi-select -> close shelf.
         if keyCode == 53 {
             if !searchField.stringValue.isEmpty {
+                cancelPendingSearchDebounce()
                 searchField.stringValue = ""
+                if isSearchFieldFocused {
+                    panel.makeFirstResponder(stripView)
+                    updateSearchPillFocusState()
+                }
+                reloadData(preserveSelection: false)
+                return nil
+            }
+            if !activeTypes.isEmpty || activeDateRange != .all || activeSourceBundleID != nil || isInContextWindowMode {
+                cancelPendingSearchDebounce()
+                activeTypes.removeAll()
+                activeDateRange = .all
+                activeSourceBundleID = nil
+                clearContextWindowMode()
                 if isSearchFieldFocused {
                     panel.makeFirstResponder(stripView)
                     updateSearchPillFocusState()
@@ -3694,10 +5705,18 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             return nil
         }
 
-        // ⌘Q quits ClipJet cleanly from the shelf (especially helpful when the menu bar icon is crowded).
+        // ⌘Q uses the same confirmation dialog as the toolbar Quit button to prevent accidental termination.
         if mods == .command && chars == "q" {
-            NSApp.terminate(nil)
+            handleQuitApp()
             return nil
+        }
+
+        // ⌘Z restores pending soft-deleted cards when no text input is actively being edited.
+        if mods == .command && chars == "z" && !isAnyTextEditingActive {
+            if !pendingDeletionIDs.isEmpty {
+                undoPendingDeletions()
+                return nil
+            }
         }
 
         // ⌘F focuses the search bar.
@@ -3710,18 +5729,21 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
         // ⌘Y always opens Quick Look regardless of focus.
         if mods == .command && chars == "y" {
+            flushPendingSearchIfNeeded()
             openQuickLookForSelected()
             return nil
         }
 
         // ⌘P opens pinboard assignment menu anchored on selected card.
         if mods == .command && chars == "p" {
+            flushPendingSearchIfNeeded()
             showPinboardMenuOnSelectedCard()
             return nil
         }
 
         // ⌘⇧S appends selected item(s) to Paste Stack.
         if mods == [.command, .shift] && chars == "s" {
+            flushPendingSearchIfNeeded()
             addSelectedToStack()
             return nil
         }
@@ -3738,6 +5760,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
         // ⌘1–⌘9 instant paste visible slot 0–8.
         if mods == .command, let digit = Int(chars), (1...9).contains(digit) {
+            flushPendingSearchIfNeeded()
             let base = stripView.firstVisibleIndex(in: stripScrollView.contentView.bounds)
             let targetIndex = base + (digit - 1)
             if items.indices.contains(targetIndex) {
@@ -3752,18 +5775,21 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             if isSearchFieldFocused, let editor = searchField.currentEditor(), editor.selectedRange.length > 0 {
                 return event
             }
+            flushPendingSearchIfNeeded()
             copySelectedItems(plainTextOnly: false)
             return nil
         }
 
-        // ⌘Delete deletes selected card(s) only when no text input is actively being edited (handled above).
-        if mods == .command && keyCode == 51 {
+        // ⌘Delete / ⌘Forward Delete soft-deletes selected card(s) only when no text input is actively being edited.
+        if mods == .command && (keyCode == 51 || keyCode == 117) {
+            flushPendingSearchIfNeeded()
             deleteSelectedItems()
             return nil
         }
 
-        // Return / Keypad Enter pastes selected card(s); Shift forces plain text.
+        // Return / Keypad Enter flushes any debounced search synchronously before pasting selected card(s).
         if keyCode == 36 || keyCode == 76 {
+            flushPendingSearchIfNeeded()
             if mods.contains(.shift) {
                 pasteSelectedItems(plainTextOnly: true)
             } else {
@@ -3774,6 +5800,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
         // Move focus from search field down to the card strip with Tab or Down Arrow.
         if isSearchFieldFocused && (keyCode == 48 || keyCode == 125) && mods.isEmpty {
+            flushPendingSearchIfNeeded()
             panel.makeFirstResponder(stripView)
             updateSearchPillFocusState()
             return nil
@@ -3782,6 +5809,7 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
         // Space opens Quick Look when the strip is focused or when the search query is empty.
         if keyCode == 49 && mods.isEmpty {
             if !isSearchFieldFocused || searchField.stringValue.isEmpty {
+                flushPendingSearchIfNeeded()
                 openQuickLookForSelected()
                 return nil
             }
@@ -3793,46 +5821,43 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
             let extending = mods.contains(.shift)
             switch keyCode {
             case 123: // Left arrow
+                flushPendingSearchIfNeeded()
                 moveSelection(to: activeIndex - 1, extending: extending)
                 return nil
             case 124: // Right arrow
+                flushPendingSearchIfNeeded()
                 moveSelection(to: activeIndex + 1, extending: extending)
                 return nil
             case 115: // Home
+                flushPendingSearchIfNeeded()
                 moveSelection(to: 0, extending: extending)
                 return nil
             case 119: // End
+                flushPendingSearchIfNeeded()
                 moveSelection(to: items.count - 1, extending: extending)
                 return nil
-            case 51, 117: // Bare Delete / Forward Delete
-                // Prevent accidental card deletion when a search query is present; require ⌘Delete unless search is empty.
-                if searchField.stringValue.isEmpty {
-                    deleteSelectedItems()
-                }
+            case 51, 117: // Bare Delete / Forward Delete disabled to prevent accidental deletion on extra backspaces
                 return nil
             default:
                 break
             }
 
-            // Type-to-search: update `stringValue` BEFORE focusing so `setStringValue:` does not abort the field editor,
-            // leaving the field editor active with the caret at the end so an immediate Backspace edits text instead of deleting cards.
-            if mods.isEmpty || mods == .shift,
-               let typed = event.characters,
-               !typed.isEmpty,
-               typed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) {
-                let updatedText = searchField.stringValue + typed
-                searchField.stringValue = updatedText
+            // Type-to-search: focus `searchField` with caret at the end and pass the original NSEvent through
+            // AppKit's responder chain so Chinese/Japanese IMEs receive the very first keystroke natively.
+            if Self.shouldTriggerTypeToSearch(
+                keyCode: keyCode,
+                modifiers: mods,
+                rawModifiers: event.modifierFlags,
+                characters: event.characters,
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers
+            ) {
                 panel.makeFirstResponder(searchField)
-                if searchField.currentEditor() == nil {
-                    searchField.selectText(nil)
-                }
                 if let editor = searchField.currentEditor() {
-                    let end = (updatedText as NSString).length
+                    let end = (searchField.stringValue as NSString).length
                     editor.selectedRange = NSRange(location: end, length: 0)
                 }
                 updateSearchPillFocusState()
-                reloadData(preserveSelection: false)
-                return nil
+                return event
             }
         }
 
@@ -3840,6 +5865,31 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
     }
 
     // MARK: - Multi-Monitor Frame Math
+
+    /// Resolves the target screen using `preferredScreenProvider` first before falling back to the display under the cursor.
+    private func resolvedTargetScreen() -> NSScreen? {
+        preferredScreenProvider?() ?? screenContainingMouse()
+    }
+
+    /// Re-positions and re-layouts the visible shelf immediately when screen resolution, Dock bounds, or displays change.
+    private func handleScreenParametersChanged() {
+        guard isPanelShown || panel.isVisible else { return }
+        let screens = NSScreen.screens
+        let activeScreen: NSScreen?
+        if let current = panel.screen, screens.contains(current) {
+            activeScreen = current
+        } else if let preferred = resolvedTargetScreen(), screens.contains(preferred) {
+            activeScreen = preferred
+        } else {
+            activeScreen = NSScreen.main ?? screens.first
+        }
+        guard let activeScreen else { return }
+        let targetFrame = visiblePanelFrame(on: activeScreen)
+        if panel.frame != targetFrame {
+            panel.setFrame(targetFrame, display: true)
+        }
+        layoutShelfContent(updateStrip: true)
+    }
 
     private func screenContainingMouse() -> NSScreen? {
         let mouse = NSEvent.mouseLocation
@@ -3850,7 +5900,8 @@ public final class ShelfPanelController: NSObject, NSSearchFieldDelegate, NSWind
 
     private func visiblePanelFrame(on screen: NSScreen) -> NSRect {
         let dims = Theme.cardDimensions(for: settings.cardSize)
-        let panelHeight = dims.panelHeight
+        let extraBannerH: CGFloat = isAccessibilityBannerVisible ? (Self.accessibilityBannerHeight + 1) : 0
+        let panelHeight = dims.panelHeight + extraBannerH
         let visible = screen.visibleFrame
         let originY = settings.shelfEdge == .bottom
             ? visible.minY

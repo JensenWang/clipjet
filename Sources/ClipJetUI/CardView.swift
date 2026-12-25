@@ -19,6 +19,10 @@ public final class CardView: NSView, NSDraggingSource {
     public var onContextMenu: (() -> NSMenu?)?
     /// Supplies external drag writers and dragged item IDs when the user drags one or more cards.
     public var onDragPayload: (() -> (writers: [NSPasteboardWriting], itemIDs: [Int64]))?
+    /// Fired when a card drag session begins so the shelf can highlight valid drop targets.
+    public var onDragSessionBegan: (() -> Void)?
+    /// Fired when a card drag session completes or cancels so the shelf can reset drop-target highlights.
+    public var onDragSessionEnded: (() -> Void)?
 
     /// Identifier of the item currently bound to this reusable cell.
     public private(set) var itemID: Int64?
@@ -1422,6 +1426,16 @@ public final class CardView: NSView, NSDraggingSource {
 
     public func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         .copy
+    }
+
+    /// Notifies observers when a card drag session starts so drop targets can display guide borders.
+    public func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+        onDragSessionBegan?()
+    }
+
+    /// Notifies observers when a card drag session finishes or cancels so drop targets clear guide borders.
+    public func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        onDragSessionEnded?()
     }
 
     /// Renders a sleek, compact floating drag-chip ghost so the pointer tip stays completely unobstructed
